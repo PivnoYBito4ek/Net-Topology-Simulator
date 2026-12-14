@@ -1,8 +1,8 @@
-# Maintainer: Net Packet Tracer Contributors (see README)
+# Maintainer: Net Topology Simulator (NTS) Contributors (see README)
 pkgname=nts
 pkgver=1.4.8
 pkgrel=1
-pkgdesc="Net Packet Tracer (NTS) — альтернатива Cisco Packet Tracer с открытым кодом"
+pkgdesc="Net Topology Simulator (NTS) — альтернатива Cisco Packet Tracer с открытым кодом"
 arch=('x86_64')
 url="https://github.com/PivnoYBito4ek/Net-Packet-Tracer"
 license=('GPL-3.0-or-later')

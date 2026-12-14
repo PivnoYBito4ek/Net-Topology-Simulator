@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-pub const APP_NAME: &str = "NTS — NetTopologySimulator";
+pub const APP_NAME: &str = "Net Topology Simulator (NTS)";
 pub const APP_VERSION: &str = "1.4.8";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -747,7 +747,7 @@ impl App {
             dialog_text: String::new(),
             status: "Пустая топология. Добавьте оборудование из палитры или нажмите F5 для демо."
                 .to_string(),
-            log: vec!["Запуск NTS (NetTopologySimulator)".to_string()],
+            log: vec!["Запуск Net Topology Simulator (NTS)".to_string()],
             pdu: Vec::new(),
             pdu_records: Vec::new(),
             pdu_selected: None,
@@ -4501,7 +4501,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "NTS (NetTopologySimulator) — собственный проект с открытым кодом: код, интерфейс и логика написаны с нуля. Распространяется по лицензии GPL-3.0-or-later.",
+                        "Net Topology Simulator (NTS) — собственный проект с открытым кодом: код, интерфейс и логика написаны с нуля. Распространяется по лицензии GPL-3.0-or-later.",
                     )
                     .small()
                     .color(theme::muted()),

@@ -1,9 +1,9 @@
-//! Net Packet Tracer — симулятор сетей с оборудованием NTS.
+//! Net Topology Simulator (NTS) — симулятор сетей с открытым кодом.
 //!
 //! Полностью самостоятельная реализация: графический интерфейс, CLI,
 //! модель оборудования и симуляция сети написаны с нуля на Rust.
 
-// Copyright (C) 2026 Net Packet Tracer contributors
+// Copyright (C) 2026 Net Topology Simulator (NTS) contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -124,7 +124,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1024.0, 640.0])
-        .with_title("NTS — NetTopologySimulator");
+        .with_title("Net Topology Simulator (NTS)");
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
@@ -134,7 +134,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "NTS — NetTopologySimulator",
+        "Net Topology Simulator (NTS)",
         options,
         Box::new(move |cc| Ok(Box::new(ui::App::new(cc, shot.clone(), open.clone())))),
     )

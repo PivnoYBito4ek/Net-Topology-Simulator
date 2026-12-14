@@ -2,7 +2,7 @@
 name = "nts"
 version = "1.4.8"
 edition = "2021"
-description = "NTS (NetTopologySimulator) — Net Packet Tracer"
+description = "Net Topology Simulator (NTS)"
 authors = ["NTS project"]
 
 [[bin]]

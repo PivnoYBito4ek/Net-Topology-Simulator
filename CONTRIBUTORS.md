@@ -1,13 +1,13 @@
 # Contributors
 
-Net Packet Tracer (NTS) разрабатывается с помощью ИИ-моделей. Вклад перечисленных
+Net Topology Simulator (NTS) разрабатывается с помощью ИИ-моделей. Вклад перечисленных
 контрибьюторов относится к разработке функционала симулятора, проверке решений
 и подготовке релизов проекта.
 
 | Контрибьютор | Вклад |
 |---|---|
-| DeepSeek v4.1 Flash | Разработка и развитие функционала Net Packet Tracer |
-| Qwen 4 max | Разработка и развитие функционала Net Packet Tracer |
+| DeepSeek v4.1 Flash | Разработка и развитие функционала Net Topology Simulator (NTS) |
+| Qwen 4 max | Разработка и развитие функционала Net Topology Simulator (NTS) |
 | Muse Spark 1.1 (Muse Ember) | Основная разработка NTS: графический интерфейс, режим симуляции, NAT, Wi-Fi и Media Bridge, портирование на Linux, сборка и релизы |
 
 GitHub показывает в графе contributors только авторов коммитов, чей email связан

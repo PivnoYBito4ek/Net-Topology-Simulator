@@ -508,7 +508,7 @@ pub fn load(text: &str) -> Result<Topology, String> {
             if l.trim().len() == 9
                 && l.trim().starts_with('E')
                 && l.trim().ends_with("|1") => {}
-        _ => return Err("Это не файл проекта Net Packet Tracer".to_string()),
+        _ => return Err("Это не файл проекта Net Topology Simulator (NTS)".to_string()),
     }
     let mut topo = Topology::empty();
     let mut acl_rules: Vec<(DevId, String, AclRule)> = Vec::new();

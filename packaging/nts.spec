@@ -1,7 +1,7 @@
 Name:           nts
 Version:        1.4.8
 Release:        1%{?dist}
-Summary:        Net Packet Tracer (NTS) — симулятор сетей с открытым кодом
+Summary:        Net Topology Simulator (NTS) — симулятор сетей с открытым кодом
 
 License:        GPL-3.0-or-later
 URL:            https://github.com/PivnoYBito4ek/Net-Packet-Tracer
@@ -49,38 +49,38 @@ install -Dm0644 assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/ap
 %{_datadir}/icons/hicolor/512x512/apps/nts.png
 
 %changelog
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.8-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.8-1
 - Зашифрованный трафик в Packet Info виден только снаружи (ESP); цепочка Media Bridge усилена IPsec/GRE/ACL
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.7-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.7-1
 - VPN-демо: GRE + IPsec + ACL в рабочем пути пакета между сайтами
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.6-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.6-1
 - Конверт и захваты симуляции видны на каждом L2-устройстве пути, включая цепочки в одной подсети
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.5-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.5-1
 - Цепочка ПК-коммутатор-роутер-Media Bridge-коммутатор-ПК; WAN-порт моста как LAN
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.4-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.4-1
 - В режиме симуляции беспроводная сеть работает как проводная (без порога сигнала)
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.3-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.3-1
 - Ping в симуляции ходит туда-обратно (Echo Request/Reply); CLI ping серией round-trip
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.2-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.2-1
 - Simple PDU, серии ping в CLI, ARP-прелюдия, Capture/Forward, вкладки OSI/Inbound/Outbound
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.1-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.1-1
 - Поочередная отправка пакетов в симуляции и автооткрытие панели симуляции
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.4.0-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.0-1
 - Режим симуляции: захват пакетов по хопам, фильтры протоколов, Packet Info
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.3.1-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.3.1-1
 - Исправлены подписи в выборе интерфейсов; ручная постановка устройств кликом
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.3.0-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.3.0-1
 - NAT PAT, Media Bridge на Wi-Fi Router, диалог выбора интерфейсов; удалён IPTV
 
-* Fri Dec 11 2026 Net Packet Tracer Contributors <contributors@netpackettracer.local> - 1.2.0-1
+* Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.2.0-1
 - Initial Fedora package template

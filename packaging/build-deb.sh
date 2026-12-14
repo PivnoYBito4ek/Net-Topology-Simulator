@@ -28,9 +28,9 @@ Version: ${VERSION}
 Section: net
 Priority: optional
 Architecture: ${ARCH}
-Maintainer: Net Packet Tracer Contributors <contributors@netpackettracer.local>
+Maintainer: Net Topology Simulator (NTS) Contributors <contributors@nts.local>
 Depends: libgtk-3-0, libgl1, libegl1, libxkbcommon0, libwayland-client0, libx11-6
-Description: Net Packet Tracer (NTS) — симулятор сетей с открытым кодом
+Description: Net Topology Simulator (NTS) — симулятор сетей с открытым кодом
  Альтернатива Cisco Packet Tracer: топология, VLAN, маршрутизация (OSPF/RIP),
  ACL/IPsec, телефония, IoT, Wi-Fi и Media Bridge. Проект развивается.
 Homepage: https://github.com/PivnoYBito4ek/Net-Packet-Tracer

@@ -1,5 +1,5 @@
 {
-  description = "Net Packet Tracer (NTS) — симулятор сетей с открытым кодом";
+  description = "Net Topology Simulator (NTS) — симулятор сетей с открытым кодом";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -37,7 +37,7 @@
               install -Dm644 assets/icon.png $out/share/icons/hicolor/512x512/apps/nts.png
             '';
             meta = with pkgs.lib; {
-              description = "Net Packet Tracer (NTS) — альтернатива Cisco Packet Tracer с открытым кодом";
+              description = "Net Topology Simulator (NTS) — альтернатива Cisco Packet Tracer с открытым кодом";
               license = licenses.gpl3Plus;
               mainProgram = "NTS";
               platforms = platforms.linux;

@@ -167,7 +167,7 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "# Net Packet Tracer settings\ntheme={}\naccent={}\nui_scale={}\nicon_scale={}\ngrid={}\ngrid_step={}\nlabels={}\nshow_model={}\nshow_ip={}\ncurved_links={}\nports={}\nport_labels={}\nshow_inspector={}\nshow_bottom={}\nbg_mode={}\nbg_image={}\nbg_blur={}\nbg_dim={}\npanel_alpha={}\ndensity={}\nanim_speed={}\n",
+            "# Net Topology Simulator (NTS) settings\ntheme={}\naccent={}\nui_scale={}\nicon_scale={}\ngrid={}\ngrid_step={}\nlabels={}\nshow_model={}\nshow_ip={}\ncurved_links={}\nports={}\nport_labels={}\nshow_inspector={}\nshow_bottom={}\nbg_mode={}\nbg_image={}\nbg_blur={}\nbg_dim={}\npanel_alpha={}\ndensity={}\nanim_speed={}\n",
             self.theme,
             self.accent,
             self.ui_scale,

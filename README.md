@@ -1,4 +1,4 @@
-# NTS — NetTopologySimulator
+# Net Topology Simulator (NTS)
 
 
 ![NTS — рабочее пространство](docs/screen-1.png)
@@ -7,7 +7,7 @@
 
 ![NTS — консоль и сервисы](docs/screen-3.png)
 
-**Net Packet Tracer** — симулятор сетей с открытым исходным кодом,
+**Net Topology Simulator (NTS)** — симулятор сетей с открытым исходным кодом,
 позиционируемый как **альтернатива Cisco Packet Tracer**. Интерфейс и принцип
 работы (топология, устройства с CLI, VLAN, маршрутизация, сервисы) знакомы
 пользователям Packet Tracer, но программа написана с нуля на Rust
@@ -226,9 +226,9 @@ git/           архив релизов
 
 ## Лицензия
 
-Copyright (C) 2026 Net Packet Tracer contributors
+Copyright (C) 2026 Net Topology Simulator (NTS) contributors
 
-NTS (NetTopologySimulator) распространяется по лицензии
+Net Topology Simulator (NTS) распространяется по лицензии
 **GNU General Public License version 3 (GPL-3.0-or-later)** — полный текст
 находится в файле `LICENSE`, также опубликован на
 https://www.gnu.org/licenses/gpl-3.0.txt
