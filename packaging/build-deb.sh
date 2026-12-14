@@ -4,7 +4,7 @@
 set -euo pipefail
 
 BIN="${1:-target/release/NTS}"
-VERSION="${VERSION:-1.4.8}"
+VERSION="${VERSION:-1.4.9}"
 ARCH="${ARCH:-amd64}"
 OUT="nts_${VERSION}_${ARCH}.deb"
 
@@ -33,7 +33,7 @@ Depends: libgtk-3-0, libgl1, libegl1, libxkbcommon0, libwayland-client0, libx11-
 Description: Net Topology Simulator (NTS) — симулятор сетей с открытым кодом
  Альтернатива Cisco Packet Tracer: топология, VLAN, маршрутизация (OSPF/RIP),
  ACL/IPsec, телефония, IoT, Wi-Fi и Media Bridge. Проект развивается.
-Homepage: https://github.com/PivnoYBito4ek/Net-Packet-Tracer
+Homepage: https://github.com/PivnoYBito4ek/Net-Topology-Simulator
 EOF
 
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT"

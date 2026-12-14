@@ -1,25 +1,25 @@
 # Maintainer: Net Topology Simulator (NTS) Contributors (see README)
 pkgname=nts
-pkgver=1.4.8
+pkgver=1.4.9
 pkgrel=1
 pkgdesc="Net Topology Simulator (NTS) — альтернатива Cisco Packet Tracer с открытым кодом"
 arch=('x86_64')
-url="https://github.com/PivnoYBito4ek/Net-Packet-Tracer"
+url="https://github.com/PivnoYBito4ek/Net-Topology-Simulator"
 license=('GPL-3.0-or-later')
 depends=('gtk3' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
 makedepends=('cargo' 'pkgconf' 'gtk3')
 # Репозиторий сейчас приватный: для AUR source нужно заменить на публичный
 # архив релиза после публикации репозитория/релиза.
-source=("git+https://github.com/PivnoYBito4ek/Net-Packet-Tracer.git#tag=v${pkgver}")
+source=("git+https://github.com/PivnoYBito4ek/Net-Topology-Simulator.git#tag=v${pkgver}")
 sha256sums=('SKIP')
 
 build() {
-  cd "$srcdir/Net-Packet-Tracer"
+  cd "$srcdir/Net-Topology-Simulator"
   cargo build --release --locked
 }
 
 package() {
-  cd "$srcdir/Net-Packet-Tracer"
+  cd "$srcdir/Net-Topology-Simulator"
   install -Dm755 "target/release/NTS" "$pkgdir/usr/bin/nts"
   install -Dm644 packaging/nts.desktop "$pkgdir/usr/share/applications/nts.desktop"
   install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/nts.png"

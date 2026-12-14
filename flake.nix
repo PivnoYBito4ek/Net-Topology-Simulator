@@ -18,7 +18,7 @@
         {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "nts";
-            version = "1.4.8";
+            version = "1.4.9";
             src = ./.;
             cargoLock = {
               lockFile = ./Cargo.lock;

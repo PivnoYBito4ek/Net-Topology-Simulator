@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.8"
+  #define MyAppVersion "1.4.9"
 #endif
 
 [Setup]
@@ -8,8 +8,8 @@ AppName=Net Topology Simulator (NTS)
 AppVerName=Net Topology Simulator (NTS) {#MyAppVersion}
 AppVersion={#MyAppVersion}
 AppPublisher=Net Topology Simulator (NTS) Contributors
-AppPublisherURL=https://github.com/PivnoYBito4ek/Net-Packet-Tracer
-AppSupportURL=https://github.com/PivnoYBito4ek/Net-Packet-Tracer/issues
+AppPublisherURL=https://github.com/PivnoYBito4ek/Net-Topology-Simulator
+AppSupportURL=https://github.com/PivnoYBito4ek/Net-Topology-Simulator/issues
 DefaultDirName={autopf}\Net Topology Simulator
 DefaultGroupName=Net Topology Simulator (NTS)
 AllowNoIcons=yes

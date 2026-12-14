@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        Net Topology Simulator (NTS) — симулятор сетей с открытым кодом
 
 License:        GPL-3.0-or-later
-URL:            https://github.com/PivnoYBito4ek/Net-Packet-Tracer
+URL:            https://github.com/PivnoYBito4ek/Net-Topology-Simulator
 Source0:        %{name}-%{version}.tar.gz
 
 BuildRequires:  cargo

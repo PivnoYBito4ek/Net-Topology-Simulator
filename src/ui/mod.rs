@@ -20,7 +20,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "Net Topology Simulator (NTS)";
-pub const APP_VERSION: &str = "1.4.8";
+pub const APP_VERSION: &str = "1.4.9";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
