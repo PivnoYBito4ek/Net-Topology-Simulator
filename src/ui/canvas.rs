@@ -924,11 +924,33 @@ fn draw_grid(painter: &egui::Painter, rect: Rect, app: &App) {    let step = app
 }
 
 fn draw_anim(app: &mut App, painter: &egui::Painter, rect: Rect) {
+    if app.sec_ui.open {
+        if let Some(atk) = &app.sec_ui.last_attack {
+            let col = if atk.blocked {
+                Color32::from_rgb(76, 196, 120)
+            } else {
+                Color32::from_rgb(232, 62, 62)
+            };
+            for pair in atk.path.windows(2) {
+                if let (Some(a), Some(b)) = (app.topo.device(pair[0]), app.topo.device(pair[1])) {
+                    let pa = w2s(app, rect, a.pos);
+                    let pb = w2s(app, rect, b.pos);
+                    painter.line_segment([pa, pb], Stroke::new(3.2_f32 * app.zoom.clamp(0.6, 1.8), col));
+                }
+            }
+            if let Some(last_id) = atk.path.last() {
+                if let Some(d) = app.topo.device(*last_id) {
+                    let p = w2s(app, rect, d.pos) + Vec2::new(0.0, -34.0 * app.zoom);
+                    painter.circle_filled(p, 7.0 * app.zoom.clamp(0.6, 1.5), col);
+                }
+            }
+        }
+    }
     let Some(anim) = &app.anim else { return };
     if anim.path.len() < 2 {
         // Пакет отброшен на первом же устройстве: конверт с крестом у источника.
         if !anim.success {
-            if let Some(d) = app.topo.device(anim.path[0]) {
+            if let Some(d) = anim.path.first().and_then(|id| app.topo.device(*id)) {
                 let p = w2s(app, rect, d.pos);
                 let env = Rect::from_center_size(p + Vec2::new(0.0, -16.0), Vec2::new(20.0, 13.0));
                 app.anim_env = Some((env.center(), 0));

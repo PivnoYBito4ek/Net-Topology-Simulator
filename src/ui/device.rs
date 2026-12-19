@@ -15,6 +15,9 @@ pub enum DesktopApp {
     IpConfig,
     Email,
     Tftp,
+    MibBrowser,
+    SnmpManager,
+    IotMonitor,
     Cli,
     Wifi,
 }
@@ -70,6 +73,27 @@ pub struct DeviceUi {
     pub route_via: String,
     pub new_vlan: String,
     pub mgmt_vlan: String,
+    // MIB Browser & SNMP Manager UI state
+    pub mib_addr: String,
+    pub mib_port: String,
+    pub mib_read_comm: String,
+    pub mib_write_comm: String,
+    pub mib_version: String,
+    pub mib_advanced_open: bool,
+    pub mib_oid: String,
+    /// 0=Get, 1=Get Next, 2=Get Bulk, 3=Walk, 4=Set
+    pub mib_op: usize,
+    pub mib_set_type: String,
+    pub mib_set_val: String,
+    pub mib_selected_desc: Option<(String, String, String, String, String)>,
+    pub mib_results: Vec<crate::snmp::SnmpResultRow>,
+    pub mib_status: String,
+    pub mib_is_err: bool,
+    pub trap_filter_kind: String,
+    pub trap_selected_id: Option<u32>,
+    pub trap_test_agent: Option<DevId>,
+    pub trap_msg: String,
+    pub agent_trap_host_buf: String,
 }
 
 impl DeviceUi {
@@ -178,6 +202,33 @@ impl DeviceUi {
             route_via: String::new(),
             new_vlan: "100".to_string(),
             mgmt_vlan: "1".to_string(),
+            mib_addr: app
+                .topo
+                .devices
+                .values()
+                .find(|x| x.snmp.enabled && x.id != id)
+                .and_then(|x| x.l3_ifaces().first().map(|(_, n)| n.addr.to_string()))
+                .unwrap_or_default(),
+            mib_port: "161".to_string(),
+            mib_read_comm: "public".to_string(),
+            mib_write_comm: "private".to_string(),
+            mib_version: "2c".to_string(),
+            mib_advanced_open: false,
+            mib_oid: ".1.3.6.1.2.1.1.1.0".to_string(),
+            mib_op: 0,
+            mib_set_type: "OctetString".to_string(),
+            mib_set_val: String::new(),
+            mib_selected_desc: None,
+            mib_results: Vec::new(),
+            mib_status: String::new(),
+            mib_is_err: false,
+            trap_filter_kind: "ALL".to_string(),
+            trap_selected_id: None,
+            trap_test_agent: None,
+            trap_msg: String::new(),
+            agent_trap_host_buf: dev
+                .and_then(|d| d.snmp.host.map(|h| h.to_string()))
+                .unwrap_or_default(),
         }
     }
 }
@@ -199,18 +250,19 @@ fn mask_to_prefix(s: &str) -> Option<u8> {
 }
 
 fn tabs_for(kind: DevKind) -> Vec<&'static str> {
-    if matches!(kind, DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart | DevKind::WifiRouter) {
+    let mut v = if matches!(kind, DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart | DevKind::WifiRouter) {
         vec!["Physical", "Config", "Wi-Fi", "NAT", "CLI", "Attributes"]
     } else if kind == DevKind::Pc || kind == DevKind::Laptop {
         let mut v = vec!["Physical", "Config", "Desktop"];
         if kind == DevKind::Laptop { v.push("Wi-Fi"); }
         v.push("Attributes");
         v
-    } else if kind.is_server() {
+    } else if kind.is_server() || matches!(kind, DevKind::SiemServer | DevKind::AaaServer) {
         vec!["Physical", "Config", "Services", "Desktop", "Attributes"]
     } else if kind.is_router()
         || kind.is_switch()
         || kind.category() == Category::Wireless
+        || kind == DevKind::IdsIps
     {
         vec!["Physical", "Config", "NAT", "CLI", "Attributes"]
     } else if kind.is_phone() || kind.is_pbx() {
@@ -223,7 +275,9 @@ fn tabs_for(kind: DevKind) -> Vec<&'static str> {
         vec!["Physical", "Config", "Desktop", "Wi-Fi", "Attributes"]
     } else {
         vec!["Physical", "Config", "Desktop", "Attributes"]
-    }
+    };
+    v.push("INFO (НПА РФ)");
+    v
 }
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -284,6 +338,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         "IoT" => iot_gateway_tab(app, &mut st, ui, id),
                         "GUI" => phone_gui(app, &mut st, ui, id),
                         "Call Manager" => call_manager(app, &mut st, ui, id),
+                        "INFO (НПА РФ)" => security_info_tab(app, ui, id),
                         _ => {}
                     }
                 });
@@ -477,10 +532,19 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
             ui.add_space(6.0);
             ui.label(RichText::new("Рабочий стол").strong().size(16.0));
             ui.add_space(6.0);
+            let trap_cnt = d.snmp_manager.traps.len();
+            let snmp_mgr_label: &str = if trap_cnt > 0 {
+                "SNMP Manager ●"
+            } else {
+                "SNMP Manager"
+            };
             let apps: Vec<(&str, &str, DesktopApp)> = if d.kind.is_server() {
                 vec![
                     (">_", "Командная строка", DesktopApp::Cli),
                     ("www", "Браузер", DesktopApp::Browser),
+                    ("MIB", "MIB Browser", DesktopApp::MibBrowser),
+                    ("TRAP", snmp_mgr_label, DesktopApp::SnmpManager),
+                    ("IoT", "IoT Монитор", DesktopApp::IotMonitor),
                 ]
             } else {
                 vec![
@@ -490,6 +554,9 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
                     ("IP", "IP-конфигурация", DesktopApp::IpConfig),
                     ("@", "Почта", DesktopApp::Email),
                     ("FTP", "TFTP", DesktopApp::Tftp),
+                    ("MIB", "MIB Browser", DesktopApp::MibBrowser),
+                    ("TRAP", snmp_mgr_label, DesktopApp::SnmpManager),
+                    ("IoT", "IoT Монитор", DesktopApp::IotMonitor),
                 ]
             };
             egui::Grid::new(("desk_apps", id)).num_columns(3).spacing([18.0, 14.0]).show(ui, |ui| {
@@ -571,6 +638,9 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
         }
         DesktopApp::Email => email_app(app, st, ui, id),
         DesktopApp::Tftp => tftp_app(app, st, ui, id),
+        DesktopApp::MibBrowser => mib_browser_app(app, st, ui, id),
+        DesktopApp::SnmpManager => snmp_manager_desktop_app(app, st, ui, id),
+        DesktopApp::IotMonitor => iot_monitor_app(app, st, ui, id),
         DesktopApp::Cli => {
             app.cli_window = Some(id);
             st.desk = DesktopApp::Menu;
@@ -600,7 +670,31 @@ fn browser(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
             } else {
                 st.browser_url.trim().to_string()
             };
-            match engine::http_get(&app.topo, id, &url) {
+            let is_https = url.starts_with("https://");
+            let http_port = if is_https { 443 } else { 80 };
+            let http_res = engine::http_get(&app.topo, id, &url);
+            let dst_srv = app
+                .topo
+                .devices
+                .values()
+                .find(|d| engine::is_service_server(d) && d.server.http.enabled)
+                .map(|d| d.id)
+                .unwrap_or(id);
+            crate::security::record_flow(
+                &mut app.topo,
+                id,
+                dst_srv,
+                if is_https { "HTTPS" } else { "HTTP" },
+                Some(http_port),
+                if http_res.is_ok() {
+                    if is_https { "Encrypt" } else { "Permit" }
+                } else {
+                    "Deny"
+                },
+                &[id, dst_srv],
+                512,
+            );
+            match http_res {
                 Ok(page) => {
                     st.browser_title = page.title;
                     st.browser_body = page.body;
@@ -656,7 +750,7 @@ fn browser(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
                     ui.horizontal(|ui| {
                         ui.label(format!("{} — {}", d.name, d.iot.state));
                         if ui.button("Переключить").clicked() {
-                            match engine::iot_toggle(&mut app.topo, dev_id) {
+                            match engine::iot_toggle_by(&mut app.topo, dev_id, Some(id)) {
                                 Ok(m) => app.log_line(m),
                                 Err(e) => app.log_line(format!("IoT: {e}")),
                             }
@@ -848,7 +942,7 @@ fn nat_tab(app: &mut App, _st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
 }
 
 fn services(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
-    let tabs = ["DHCP", "DNS", "HTTP", "TFTP", "Email", "FTP", "NTP", "AAA", "IoT"];
+    let tabs = ["DHCP", "DNS", "HTTP", "TFTP", "Email", "FTP", "NTP", "AAA", "SNMP", "IoT"];
     ui.horizontal_wrapped(|ui| {
         for (i, t) in tabs.iter().enumerate() {
             if ui.selectable_label(st.services_tab == i, *t).clicked() {
@@ -866,6 +960,7 @@ fn services(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
         5 => ftp_service(app, st, ui, id),
         6 => ntp_service(app, ui, id),
         7 => aaa_service(app, st, ui, id),
+        8 => snmp_manager_panel(app, st, ui, id),
         _ => iot_service(app, st, ui, id),
     }
 }
@@ -1594,6 +1689,703 @@ fn quick_network_config(
     if !st.ip_msg.is_empty() {
         ui.label(RichText::new(&st.ip_msg).size(12.0).color(theme::muted()));
     }
+    snmp_agent_quick_config(app, st, ui, id);
+}
+
+fn snmp_agent_quick_config(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
+    let Some(d) = app.topo.device(id).cloned() else { return };
+    ui.add_space(10.0);
+    ui.separator();
+    ui.label(RichText::new("Порты (административный статус + linkUp/linkDown Trap)").strong());
+    let mut toggled: Option<(usize, bool)> = None;
+    ui.horizontal_wrapped(|ui| {
+        for (i, p) in d.ports.iter().enumerate() {
+            let mut en = p.enabled;
+            if ui.checkbox(&mut en, &p.name).changed() {
+                toggled = Some((i, en));
+            }
+        }
+    });
+    if let Some((pidx, new_en)) = toggled {
+        if let Some(x) = app.topo.device_mut(id) {
+            if let Some(p) = x.ports.get_mut(pidx) {
+                p.enabled = new_en;
+            }
+        }
+        crate::snmp::notify_port_state_change(&mut app.topo, id, pidx, new_en);
+        app.dirty = true;
+    }
+
+    ui.add_space(6.0);
+    ui.label(RichText::new("SNMP-агент и ловушки (SNMP Traps)").strong());
+    let mut snmp_en = d.snmp.enabled;
+    let mut traps_en = d.snmp.traps;
+    ui.horizontal(|ui| {
+        if ui.checkbox(&mut snmp_en, "Включить SNMP-агент").changed() {
+            if let Some(x) = app.topo.device_mut(id) {
+                x.snmp.enabled = snmp_en;
+                if snmp_en && x.snmp.communities.is_empty() {
+                    x.snmp.set_community("public", "ro");
+                    x.snmp.set_community("private", "rw");
+                }
+            }
+            app.dirty = true;
+        }
+        if ui.checkbox(&mut traps_en, "Включить SNMP Traps").changed() {
+            if let Some(x) = app.topo.device_mut(id) {
+                x.snmp.traps = traps_en;
+                if traps_en {
+                    x.snmp.enabled = true;
+                }
+            }
+            app.dirty = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Trap Host (IP):");
+        ui.add(
+            TextEdit::singleline(&mut st.agent_trap_host_buf)
+                .desired_width(140.0)
+                .hint_text("192.168.10.10"),
+        );
+        if ui.button("Задать Host").clicked() {
+            if let Some(ip) = crate::model::parse_ip(&st.agent_trap_host_buf) {
+                if let Some(x) = app.topo.device_mut(id) {
+                    x.snmp.add_trap_host(ip, Some("2c"), Some("public"));
+                    x.snmp.traps = true;
+                }
+                app.dirty = true;
+                st.trap_msg = format!("Trap host {ip} сохранён");
+            } else {
+                st.trap_msg = "Некорректный IP получателя Trap".to_string();
+            }
+        }
+        if ui.button("Тестовый Trap").clicked() {
+            match crate::snmp::emit_test_trap(&mut app.topo, id, SnmpTrapKind::TestTrap, "GUI проверка") {
+                Ok(n) => st.trap_msg = format!("Отправлен тестовый Trap (доставлено: {n})"),
+                Err(e) => st.trap_msg = e,
+            }
+        }
+    });
+    if !st.trap_msg.is_empty() {
+        ui.label(RichText::new(&st.trap_msg).size(11.0).color(theme::accent()));
+    }
+}
+
+fn render_mib_tree_node(
+    ui: &mut egui::Ui,
+    node: &crate::snmp::MibTreeSpec,
+    st: &mut DeviceUi,
+    default_open: bool,
+) {
+    if node.children.is_empty() {
+        let rw_badge = if node.access == "read-write" { " [RW]" } else { "" };
+        let selected = st.mib_oid.trim() == node.oid;
+        if ui
+            .selectable_label(selected, format!("📄 {}{rw_badge}", node.name))
+            .clicked()
+        {
+            st.mib_oid = node.oid.to_string();
+            st.mib_set_type = node.syntax.to_string();
+            st.mib_selected_desc = Some((
+                node.name.to_string(),
+                node.oid.to_string(),
+                node.access.to_string(),
+                node.syntax.to_string(),
+                node.description.to_string(),
+            ));
+        }
+    } else {
+        let resp = egui::CollapsingHeader::new(format!("📁 {}", node.name))
+            .id_salt(("mib_tree", node.oid))
+            .default_open(default_open)
+            .show(ui, |ui| {
+                for ch in node.children {
+                    render_mib_tree_node(ui, ch, st, false);
+                }
+            });
+        if resp.header_response.clicked() {
+            st.mib_oid = node.oid.to_string();
+            st.mib_selected_desc = Some((
+                node.name.to_string(),
+                node.oid.to_string(),
+                node.access.to_string(),
+                node.syntax.to_string(),
+                node.description.to_string(),
+            ));
+        }
+    }
+}
+
+fn mib_browser_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
+    let trap_count = app
+        .topo
+        .device(id)
+        .map(|d| d.snmp_manager.traps.len())
+        .unwrap_or(0);
+    ui.horizontal(|ui| {
+        if ui.button("← Назад").clicked() {
+            st.desk = DesktopApp::Menu;
+        }
+        ui.label(RichText::new("MIB Browser (SNMP Client)").strong().size(15.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .button(format!("📡 SNMP Manager (Traps: {trap_count})"))
+                .clicked()
+            {
+                st.desk = DesktopApp::SnmpManager;
+            }
+        });
+    });
+    ui.separator();
+
+    // Верхняя панель адреса и кнопки Advanced... (как в Cisco Packet Tracer)
+    let agents: Vec<(String, String)> = app
+        .topo
+        .devices
+        .values()
+        .filter(|x| x.id != id && !x.l3_ifaces().is_empty())
+        .filter_map(|x| {
+            let ip = x.l3_ifaces().first()?.1.addr.to_string();
+            let tag = if x.snmp.enabled { "SNMP вкл" } else { "SNMP выкл" };
+            Some((format!("{} ({ip} · {tag})", x.name), ip))
+        })
+        .collect();
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Address:");
+        ui.add(
+            TextEdit::singleline(&mut st.mib_addr)
+                .desired_width(150.0)
+                .hint_text("192.168.10.1"),
+        );
+        egui::ComboBox::from_id_salt(("mib_pick_agent", id))
+            .selected_text("Выбрать узел…")
+            .width(175.0)
+            .show_ui(ui, |ui| {
+                for (label, ip) in &agents {
+                    if ui.selectable_label(st.mib_addr == *ip, label).clicked() {
+                        st.mib_addr = ip.clone();
+                    }
+                }
+            });
+        if ui
+            .button(if st.mib_advanced_open {
+                "Advanced ▲"
+            } else {
+                "Advanced…"
+            })
+            .clicked()
+        {
+            st.mib_advanced_open = !st.mib_advanced_open;
+        }
+    });
+
+    if st.mib_advanced_open {
+        egui::Frame::new()
+            .fill(theme::panel3())
+            .corner_radius(6.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                egui::Grid::new(("mib_adv", id))
+                    .num_columns(4)
+                    .spacing([10.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.label("Port:");
+                        ui.add(TextEdit::singleline(&mut st.mib_port).desired_width(65.0));
+                        ui.label("SNMP Version:");
+                        egui::ComboBox::from_id_salt(("mib_ver", id))
+                            .selected_text(format!("v{}", st.mib_version))
+                            .width(85.0)
+                            .show_ui(ui, |ui| {
+                                for v in ["1", "2c", "3"] {
+                                    if ui
+                                        .selectable_label(st.mib_version == v, format!("v{v}"))
+                                        .clicked()
+                                    {
+                                        st.mib_version = v.to_string();
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Read Community:");
+                        ui.add(TextEdit::singleline(&mut st.mib_read_comm).desired_width(120.0));
+                        ui.label("Write Community:");
+                        ui.add(TextEdit::singleline(&mut st.mib_write_comm).desired_width(120.0));
+                        ui.end_row();
+                    });
+            });
+    }
+
+    let op_names = ["Get", "Get Next", "Get Bulk", "Walk", "Set"];
+    let mut trigger_go = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("OID:");
+        ui.add(
+            TextEdit::singleline(&mut st.mib_oid)
+                .desired_width(220.0)
+                .hint_text(".1.3.6.1.2.1.1.1.0"),
+        );
+        ui.label("Operations:");
+        egui::ComboBox::from_id_salt(("mib_op", id))
+            .selected_text(op_names[st.mib_op.min(4)])
+            .width(105.0)
+            .show_ui(ui, |ui| {
+                for (idx, name) in op_names.iter().enumerate() {
+                    if ui.selectable_label(st.mib_op == idx, *name).clicked() {
+                        st.mib_op = idx;
+                    }
+                }
+            });
+        if ui.button(RichText::new("▶ Go").strong()).clicked() {
+            trigger_go = true;
+        }
+        if ui.button("Очистить").clicked() {
+            st.mib_results.clear();
+            st.mib_status.clear();
+            st.mib_is_err = false;
+        }
+    });
+
+    if st.mib_op == 4 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Data Type:");
+            egui::ComboBox::from_id_salt(("mib_stype", id))
+                .selected_text(&st.mib_set_type)
+                .width(115.0)
+                .show_ui(ui, |ui| {
+                    for t in ["OctetString", "Integer", "IpAddress", "ObjectID"] {
+                        if ui.selectable_label(st.mib_set_type == t, t).clicked() {
+                            st.mib_set_type = t.to_string();
+                        }
+                    }
+                });
+            ui.label("Value:");
+            ui.add(
+                TextEdit::singleline(&mut st.mib_set_val)
+                    .desired_width(210.0)
+                    .hint_text("новое значение (для ifAdminStatus: 1 или 2)"),
+            );
+        });
+    }
+
+    if trigger_go {
+        let port = st.mib_port.trim().parse::<u16>().unwrap_or(161);
+        let (op, comm) = match st.mib_op {
+            0 => (crate::snmp::SnmpOp::Get, st.mib_read_comm.clone()),
+            1 => (crate::snmp::SnmpOp::GetNext, st.mib_read_comm.clone()),
+            2 => (
+                crate::snmp::SnmpOp::GetBulk { max_repetitions: 10 },
+                st.mib_read_comm.clone(),
+            ),
+            3 => (crate::snmp::SnmpOp::Walk, st.mib_read_comm.clone()),
+            _ => (
+                crate::snmp::SnmpOp::Set {
+                    value_type: st.mib_set_type.clone(),
+                    value: st.mib_set_val.clone(),
+                },
+                st.mib_write_comm.clone(),
+            ),
+        };
+        let req = crate::snmp::SnmpRequest {
+            target: st.mib_addr.clone(),
+            port,
+            community: comm,
+            version: st.mib_version.clone(),
+            oid: st.mib_oid.clone(),
+            op,
+        };
+        match crate::snmp::execute_request(&mut app.topo, id, &req) {
+            Ok(res) => {
+                if st.mib_op == 1 {
+                    if let Some(next) = &res.next_oid {
+                        st.mib_oid = next.clone();
+                    }
+                }
+                if st.mib_op == 4 {
+                    app.dirty = true;
+                }
+                st.mib_status = res.summary;
+                st.mib_is_err = false;
+                st.mib_results = res.rows;
+            }
+            Err(e) => {
+                st.mib_status = e;
+                st.mib_is_err = true;
+            }
+        }
+    }
+
+    if !st.mib_status.is_empty() {
+        let col = if st.mib_is_err { theme::err() } else { theme::ok() };
+        ui.label(RichText::new(&st.mib_status).size(12.0).color(col));
+    }
+    ui.separator();
+
+    // Двухколоночная раскладка: слева дерево MIB + карточка атрибутов, справа Result Table.
+    ui.columns(2, |cols| {
+        cols[0].label(RichText::new("SNMP MIBs (Router / Switch Std MIB)").strong());
+        egui::ScrollArea::vertical()
+            .id_salt(("mib_tree_scroll", id))
+            .max_height(220.0)
+            .show(&mut cols[0], |ui| {
+                for root in crate::snmp::MIB_TREE {
+                    render_mib_tree_node(ui, root, st, true);
+                }
+            });
+        if let Some((name, oid, acc, syn, desc)) = &st.mib_selected_desc {
+            cols[0].add_space(4.0);
+            egui::Frame::new()
+                .fill(theme::panel3())
+                .corner_radius(6.0)
+                .inner_margin(6.0)
+                .show(&mut cols[0], |ui| {
+                    ui.label(RichText::new(format!("{name} ({oid})")).strong().size(11.5));
+                    ui.label(
+                        RichText::new(format!("Access: {acc} · Syntax: {syn}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::accent()),
+                    );
+                    ui.label(RichText::new(desc).size(11.0).color(theme::muted()));
+                });
+        }
+
+        cols[1].label(RichText::new(format!("Result Table ({})", st.mib_results.len())).strong());
+        egui::ScrollArea::vertical()
+            .id_salt(("mib_res_scroll", id))
+            .max_height(310.0)
+            .show(&mut cols[1], |ui| {
+                if st.mib_results.is_empty() {
+                    ui.label(
+                        RichText::new("Выберите узел в дереве MIB слева (например system → Walk или sysName.0 → Get) и нажмите «Go».")
+                            .size(11.5)
+                            .color(theme::muted()),
+                    );
+                } else {
+                    let mut picked_oid: Option<String> = None;
+                    egui::Grid::new(("mib_res_grid", id))
+                        .num_columns(3)
+                        .striped(true)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Name / OID").small().strong());
+                            ui.label(RichText::new("Value").small().strong());
+                            ui.label(RichText::new("Type").small().strong());
+                            ui.end_row();
+                            for row in &st.mib_results {
+                                if ui
+                                    .selectable_label(
+                                        st.mib_oid == row.oid,
+                                        RichText::new(format!("{}\n{}", row.name, row.oid))
+                                            .monospace()
+                                            .size(10.5),
+                                    )
+                                    .on_hover_text("Клик копирует OID в строку запроса")
+                                    .clicked()
+                                {
+                                    picked_oid = Some(row.oid.clone());
+                                }
+                                ui.label(RichText::new(&row.value).monospace().size(11.0));
+                                ui.label(
+                                    RichText::new(&row.asn_type)
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(theme::muted()),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(oid) = picked_oid {
+                        st.mib_oid = oid;
+                    }
+                }
+            });
+    });
+}
+
+fn snmp_manager_desktop_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
+    ui.horizontal(|ui| {
+        if ui.button("← Назад").clicked() {
+            st.desk = DesktopApp::Menu;
+        }
+        ui.label(
+            RichText::new("SNMP Manager — Мониторинг Trap-сообщений (UDP 162)")
+                .strong()
+                .size(15.0),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("🔍 MIB Browser").clicked() {
+                st.desk = DesktopApp::MibBrowser;
+            }
+        });
+    });
+    ui.separator();
+    snmp_manager_panel(app, st, ui, id);
+}
+
+fn snmp_manager_panel(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
+    let Some(d) = app.topo.device(id).cloned() else { return };
+    let my_ip = d
+        .l3_ifaces()
+        .first()
+        .map(|(_, n)| n.addr.to_string())
+        .unwrap_or_else(|| "IP не задан".to_string());
+
+    ui.horizontal_wrapped(|ui| {
+        let mut en = d.snmp_manager.enabled;
+        if ui
+            .checkbox(&mut en, format!("Слушать SNMP Traps (UDP {}, IP: {my_ip})", d.snmp_manager.port))
+            .changed()
+        {
+            if let Some(x) = app.topo.device_mut(id) {
+                x.snmp_manager.enabled = en;
+            }
+            app.dirty = true;
+        }
+        ui.label("Фильтр community:");
+        let mut cfilt = d.snmp_manager.community_filter.clone();
+        if ui
+            .add(
+                TextEdit::singleline(&mut cfilt)
+                    .desired_width(95.0)
+                    .hint_text("все"),
+            )
+            .changed()
+        {
+            if let Some(x) = app.topo.device_mut(id) {
+                x.snmp_manager.community_filter = cfilt;
+            }
+            app.dirty = true;
+        }
+        ui.label("Тип:");
+        egui::ComboBox::from_id_salt(("trap_kind_filt", id))
+            .selected_text(if st.trap_filter_kind == "ALL" {
+                "Все типы"
+            } else {
+                &st.trap_filter_kind
+            })
+            .width(135.0)
+            .show_ui(ui, |ui| {
+                for k in [
+                    "ALL",
+                    "linkDown",
+                    "linkUp",
+                    "authenticationFailure",
+                    "entConfigChange",
+                    "coldStart",
+                    "ntsTestNotification",
+                ] {
+                    let lbl = if k == "ALL" { "Все типы" } else { k };
+                    if ui.selectable_label(st.trap_filter_kind == k, lbl).clicked() {
+                        st.trap_filter_kind = k.to_string();
+                    }
+                }
+            });
+        if ui.button("Очистить журнал").clicked() {
+            if let Some(x) = app.topo.device_mut(id) {
+                x.snmp_manager.traps.clear();
+            }
+            st.trap_selected_id = None;
+        }
+    });
+
+    // Панель быстрой проверки доставки Trap с любого SNMP-агента топологии.
+    let snmp_agents: Vec<(DevId, String)> = app
+        .topo
+        .devices
+        .values()
+        .filter(|x| x.id != id && (x.snmp.enabled || x.kind.is_router() || x.kind.is_switch()))
+        .map(|x| (x.id, format!("{} ({})", x.name, if x.snmp.traps { "traps вкл" } else { "traps выкл" })))
+        .collect();
+    if !snmp_agents.is_empty() {
+        if st.trap_test_agent.is_none() {
+            st.trap_test_agent = snmp_agents.first().map(|(aid, _)| *aid);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Проверка с агента:").small().color(theme::muted()));
+            let cur_lbl = st
+                .trap_test_agent
+                .and_then(|aid| snmp_agents.iter().find(|(i, _)| *i == aid))
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("Выберите агент");
+            egui::ComboBox::from_id_salt(("trap_test_ag", id))
+                .selected_text(cur_lbl)
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for (aid, lbl) in &snmp_agents {
+                        if ui.selectable_label(st.trap_test_agent == Some(*aid), lbl).clicked() {
+                            st.trap_test_agent = Some(*aid);
+                        }
+                    }
+                });
+            if ui.button("Отправить Test Trap").clicked() {
+                if let Some(aid) = st.trap_test_agent {
+                    match crate::snmp::emit_test_trap(
+                        &mut app.topo,
+                        aid,
+                        SnmpTrapKind::TestTrap,
+                        "проверка из SNMP Manager",
+                    ) {
+                        Ok(n) => {
+                            st.trap_msg = format!("Trap отправлен (принято менеджерами: {n})");
+                        }
+                        Err(e) => st.trap_msg = e,
+                    }
+                }
+            }
+            if !st.trap_msg.is_empty() {
+                ui.label(RichText::new(&st.trap_msg).small().color(theme::accent()));
+            }
+        });
+    }
+
+    ui.separator();
+    let traps: Vec<SnmpTrapRecord> = app
+        .topo
+        .device(id)
+        .map(|x| {
+            x.snmp_manager
+                .traps
+                .iter()
+                .filter(|t| st.trap_filter_kind == "ALL" || t.kind.name() == st.trap_filter_kind)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+
+    ui.label(
+        RichText::new(format!(
+            "Принято SNMP Trap-сообщений: {}",
+            traps.len()
+        ))
+        .strong(),
+    );
+
+    if traps.is_empty() {
+        ui.label(
+            RichText::new(
+                "Журнал пуст. Чтобы получить Trap:\n\
+                 1) На маршрутизаторе/коммутаторе выполните:\n\
+                    snmp-server community public ro\n\
+                    snmp-server host <IP этого узла> version 2c public\n\
+                    snmp-server enable traps\n\
+                 2) Выключите/включите интерфейс (shutdown / no shutdown), введите неверную community в MIB Browser, выполните write memory или команду test snmp trap.",
+            )
+            .size(11.5)
+            .color(theme::muted()),
+        );
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt(("trap_table_scroll", id))
+        .max_height(195.0)
+        .show(ui, |ui| {
+            egui::Grid::new(("trap_grid", id))
+                .num_columns(6)
+                .striped(true)
+                .spacing([10.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("#").small().strong());
+                    ui.label(RichText::new("Уровень").small().strong());
+                    ui.label(RichText::new("Агент (SRC IP)").small().strong());
+                    ui.label(RichText::new("SNMP").small().strong());
+                    ui.label(RichText::new("Trap / OID").small().strong());
+                    ui.label(RichText::new("Событие").small().strong());
+                    ui.end_row();
+                    for t in traps.iter().rev() {
+                        let sev_col = match t.kind {
+                            SnmpTrapKind::LinkDown | SnmpTrapKind::AuthFailure => theme::err(),
+                            SnmpTrapKind::LinkUp => theme::ok(),
+                            _ => theme::accent(),
+                        };
+                        let is_sel = st.trap_selected_id == Some(t.id);
+                        if ui
+                            .selectable_label(is_sel, format!("#{}", t.id))
+                            .clicked()
+                        {
+                            st.trap_selected_id = Some(t.id);
+                        }
+                        ui.label(RichText::new(t.kind.severity_ru()).small().color(sev_col));
+                        ui.label(
+                            RichText::new(format!("{} ({})", t.agent_name, t.src_ip))
+                                .monospace()
+                                .size(11.0),
+                        );
+                        ui.label(
+                            RichText::new(format!("v{} · {}", t.version, t.community))
+                                .monospace()
+                                .size(11.0),
+                        );
+                        if ui
+                            .selectable_label(
+                                is_sel,
+                                RichText::new(format!("{} ({})", t.kind.name(), t.trap_oid))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(sev_col),
+                            )
+                            .clicked()
+                        {
+                            st.trap_selected_id = Some(t.id);
+                        }
+                        ui.label(RichText::new(&t.summary).size(11.0));
+                        ui.end_row();
+                    }
+                });
+        });
+
+    let chosen = st
+        .trap_selected_id
+        .and_then(|tid| traps.iter().find(|t| t.id == tid))
+        .or_else(|| traps.last());
+    if let Some(t) = chosen {
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(theme::panel3())
+            .corner_radius(6.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Детали Trap #{} — {} ({}) · {} -> {}:162 · SNMPv{} (community: {}, generic={})",
+                        t.id,
+                        t.kind.name(),
+                        t.trap_oid,
+                        t.src_ip,
+                        t.dst_ip,
+                        t.version,
+                        t.community,
+                        t.kind.generic_code()
+                    ))
+                    .strong()
+                    .size(11.5),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("trap_vb_scroll", id))
+                    .max_height(130.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("trap_vb_grid", id, t.id))
+                            .num_columns(3)
+                            .striped(true)
+                            .spacing([12.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("OID").small().color(theme::muted()));
+                                ui.label(RichText::new("MIB Object").small().color(theme::muted()));
+                                ui.label(RichText::new("Value (VarBind)").small().color(theme::muted()));
+                                ui.end_row();
+                                for (oid, name, val) in &t.varbinds {
+                                    ui.label(RichText::new(oid).monospace().size(11.0));
+                                    ui.label(RichText::new(name).monospace().size(11.0).strong());
+                                    ui.label(RichText::new(val).monospace().size(11.0));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+    }
 }
 
 fn cli_tab(app: &mut App, ui: &mut egui::Ui, id: DevId) {
@@ -1792,5 +2584,380 @@ pub fn service_badge(dev: &Device) -> String {
         "сервисы выключены".to_string()
     } else {
         parts.join(" · ")
+    }
+}
+
+/// Вкладка «INFO (НПА РФ)», настройки СЗИ/L2-защиты и панель «СКЗИ + Журнал доступа IoT».
+fn security_info_tab(app: &mut App, ui: &mut egui::Ui, id: DevId) {
+    let Some(dev_snap) = app.topo.device(id).cloned() else {
+        return;
+    };
+
+    ui.strong("Нормативно-правовая база РФ (НПА) для данного устройства / СЗИ");
+    ui.add_space(4.0);
+    for r in crate::security::legal_info_for_device(&dev_snap) {
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(r.doc_id)
+                        .strong()
+                        .color(egui::Color32::from_rgb(94, 178, 242)),
+                );
+                ui.label(RichText::new(r.title).strong());
+            });
+            ui.label(RichText::new(format!("Применимость: {}", r.applicability)).small());
+            ui.label(
+                RichText::new(format!("Меры ИБ: {}", r.measures))
+                    .small()
+                    .color(theme::muted()),
+            );
+        });
+    }
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.strong("Параметры защиты устройства (СЗИ / L2 / L3 / ГОСТ СКЗИ)");
+    if let Some(d) = app.topo.device_mut(id) {
+        if d.kind.is_switch() {
+            ui.checkbox(&mut d.security.dhcp_snooping, "DHCP Snooping (защита от Rogue DHCP)");
+            ui.checkbox(&mut d.security.dai_enabled, "Dynamic ARP Inspection — DAI (защита от ARP Spoofing / MITM)");
+            ui.checkbox(&mut d.security.port_security, "Port Security (защита от MAC Flooding)");
+        }
+        if d.kind.is_router() {
+            ui.checkbox(&mut d.security.urpf_enabled, "Unicast RPF — uRPF (защита от IP Spoofing)");
+            ui.horizontal(|ui| {
+                ui.label("Зона безопасности МЭ:");
+                egui::ComboBox::from_id_salt(("sec_zone", id))
+                    .selected_text(&d.security.security_zone)
+                    .show_ui(ui, |ui| {
+                        for z in ["Trust", "DMZ", "Untrust"] {
+                            ui.selectable_value(&mut d.security.security_zone, z.to_string(), z);
+                        }
+                    });
+            });
+        }
+        if matches!(d.kind, DevKind::Ngfw | DevKind::IdsIps) {
+            ui.checkbox(&mut d.security.ips_enabled, "СОВ / IPS сигнатурный анализ включён");
+            ui.checkbox(&mut d.security.ips_inline_block, "Режим IPS Inline Block (активная блокировка атак)");
+        }
+        if d.kind == DevKind::CryptoGateway {
+            ui.horizontal(|ui| {
+                ui.label("Класс СКЗИ (ФСБ № 378):");
+                egui::ComboBox::from_id_salt(("gost_cls", id))
+                    .selected_text(&d.security.gost_class)
+                    .show_ui(ui, |ui| {
+                        for cls in ["КС1", "КС2", "КС3"] {
+                            ui.selectable_value(&mut d.security.gost_class, cls.to_string(), cls);
+                        }
+                    });
+                ui.label("Шифр ГОСТ:");
+                egui::ComboBox::from_id_salt(("gost_ciph", id))
+                    .selected_text(&d.security.gost_cipher)
+                    .show_ui(ui, |ui| {
+                        for c in ["Кузнечик", "Магма", "ГОСТ TLS"] {
+                            ui.selectable_value(&mut d.security.gost_cipher, c.to_string(), c);
+                        }
+                    });
+            });
+        }
+    }
+
+    // Автоматический расчёт криптозащиты IoT исходя из подключённого СКЗИ / IPsec / Wi-Fi
+    if dev_snap.kind.is_iot() {
+        let (eff_mode, eff_src) = engine::effective_iot_crypto(&app.topo, id);
+        let col = if eff_mode.is_encrypted() {
+            egui::Color32::from_rgb(76, 196, 120)
+        } else {
+            egui::Color32::from_rgb(236, 140, 56)
+        };
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Защита канала IoT (определяется по топологии):");
+                ui.label(RichText::new(eff_mode.title_ru()).strong().color(col));
+            });
+            ui.label(RichText::new(format!("Источник защиты: {eff_src}")).small());
+            ui.label(
+                RichText::new(
+                    "Защита назначается автоматически при подключении СКЗИ (ГОСТ-шлюза), настройке IPsec на маршрутизаторе или Wi-Fi WPA2/WPA3.",
+                )
+                .small()
+                .color(theme::muted()),
+            );
+        });
+    }
+    if dev_snap.server.iot.enabled || dev_snap.kind.is_iot_gateway() {
+        let (eff_mode, eff_src) = engine::effective_iot_server_crypto(&app.topo, id);
+        let col = if eff_mode.is_encrypted() {
+            egui::Color32::from_rgb(76, 196, 120)
+        } else {
+            egui::Color32::from_rgb(236, 140, 56)
+        };
+        ui.add_space(6.0);
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Защита IoT-сервера (определяется по топологии):");
+                ui.label(RichText::new(eff_mode.title_ru()).strong().color(col));
+            });
+            ui.label(RichText::new(format!("Источник защиты: {eff_src}")).small());
+        });
+    }
+
+    // Журнал аудита доступа IoT (для IoT-устройств и IoT-серверов/шлюзов)
+    let iot_log: Vec<IotAccessEvent> = app
+        .topo
+        .device(id)
+        .map(|d| {
+            if d.kind.is_iot() {
+                d.iot.access_log.clone()
+            } else {
+                d.server.iot.access_log.clone()
+            }
+        })
+        .unwrap_or_default();
+
+    if dev_snap.kind.is_iot() || dev_snap.server.iot.enabled || dev_snap.kind.is_iot_gateway() {
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong(format!("Журнал аудита доступа IoT ({})", iot_log.len()));
+        if iot_log.is_empty() {
+            ui.label(
+                RichText::new("Записей доступа пока нет (появятся при регистрации, чтении и управлении IoT).")
+                    .small()
+                    .color(theme::muted()),
+            );
+        } else {
+            egui::Grid::new(("iot_access_log_grid", id))
+                .striped(true)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("Тик");
+                    ui.strong("Актор (Кто)");
+                    ui.strong("IP / MAC");
+                    ui.strong("Действие");
+                    ui.strong("СКЗИ / Протокол");
+                    ui.strong("Итог");
+                    ui.end_row();
+                    for ev in iot_log.iter().rev().take(40) {
+                        ui.label(ev.tick.to_string());
+                        ui.label(&ev.actor_name);
+                        ui.label(format!(
+                            "{} / {}",
+                            ev.actor_ip
+                                .map(|x| x.to_string())
+                                .unwrap_or_else(|| "—".into()),
+                            ev.actor_mac
+                        ));
+                        ui.label(&ev.action);
+                        ui.label(&ev.crypto_used);
+                        let col = if ev.allowed {
+                            egui::Color32::from_rgb(76, 196, 120)
+                        } else {
+                            egui::Color32::from_rgb(228, 78, 78)
+                        };
+                        ui.label(
+                            RichText::new(if ev.allowed { "OK" } else { "ОТКАЗ" }).color(col),
+                        );
+                        ui.end_row();
+                    }
+                });
+        }
+    }
+
+    // Если это SIEM-сервер — показываем кнопку быстрого перехода в Центр ИБ
+    if dev_snap.kind == DevKind::SiemServer {
+        ui.add_space(8.0);
+        if ui.button("Открыть журнал SIEM и Центр безопасности (ИБ)").clicked() {
+            app.sec_ui.tab = 2;
+            app.sec_ui.open = true;
+        }
+    }
+}
+
+/// Приложение «IoT Монитор» на компьютере (PC/Laptop) и сервере (Server/SIEM/AAA).
+/// Показывает состояние всех IoT-устройств в сети, их сетевую доступность, телеметрию,
+/// фактическую защиту (СКЗИ / IPsec / Wi-Fi) и журнал аудита доступа.
+fn iot_monitor_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
+    ui.horizontal(|ui| {
+        if ui.button("← Назад").clicked() {
+            st.desk = DesktopApp::Menu;
+        }
+        ui.label(RichText::new("📡 Мониторинг состояния IoT-устройств").strong());
+    });
+    ui.separator();
+
+    if !st.iot_msg.is_empty() {
+        ui.label(RichText::new(&st.iot_msg).color(theme::accent()));
+    }
+
+    let iot_ids: Vec<DevId> = app
+        .topo
+        .devices
+        .values()
+        .filter(|d| d.kind.is_iot())
+        .map(|d| d.id)
+        .collect();
+
+    if iot_ids.is_empty() {
+        ui.label(
+            RichText::new("В топологии пока нет IoT-устройств. Добавьте камеру, датчик, термостат или лампу из палитры «IoT».")
+                .color(theme::muted()),
+        );
+        return;
+    }
+
+    let mut pending_poll: Option<DevId> = None;
+    let mut pending_toggle: Option<DevId> = None;
+
+    egui::Grid::new(("iot_mon_grid", id))
+        .striped(true)
+        .spacing([10.0, 6.0])
+        .show(ui, |ui| {
+            ui.strong("Устройство");
+            ui.strong("IP-адрес");
+            ui.strong("Связь");
+            ui.strong("Состояние / Телеметрия");
+            ui.strong("Защита (СКЗИ / Сеть)");
+            ui.strong("Действия");
+            ui.end_row();
+
+            for &iot_id in &iot_ids {
+                let Some(d) = app.topo.device(iot_id) else {
+                    continue;
+                };
+                let is_off = d.iot.state.eq_ignore_ascii_case("off");
+                let ip = d.l3_ifaces().first().map(|(_, n)| n.addr);
+                let ping_ok = ip
+                    .map(|dst| engine::simulate_ping(&app.topo, id, dst, None).success)
+                    .unwrap_or(false);
+                let reachable = !is_off && ping_ok;
+                let can_power_on = ping_ok;
+                let (eff_crypto, eff_src) = engine::effective_iot_crypto(&app.topo, iot_id);
+                let tele = if is_off {
+                    "— (выключено, нет отклика)".to_string()
+                } else {
+                    engine::iot_read(&app.topo, iot_id)
+                        .unwrap_or_else(|_| format!("{} (не зарег.)", d.iot.state))
+                };
+
+                ui.label(format!("{} ({})", d.name, d.kind.model()));
+                ui.label(ip.map(|x| x.to_string()).unwrap_or_else(|| "—".into()));
+                let (link_text, link_col) = if is_off {
+                    ("Нет отклика (off)", theme::muted())
+                } else if reachable {
+                    ("Доступен", egui::Color32::from_rgb(76, 196, 120))
+                } else {
+                    ("Нет связи", egui::Color32::from_rgb(228, 78, 78))
+                };
+                ui.label(RichText::new(link_text).color(link_col));
+                ui.label(if is_off {
+                    RichText::new(tele).color(theme::muted())
+                } else {
+                    RichText::new(tele)
+                });
+
+                let sec_col = if eff_crypto.is_encrypted() {
+                    egui::Color32::from_rgb(76, 196, 120)
+                } else {
+                    egui::Color32::from_rgb(236, 140, 56)
+                };
+                ui.label(RichText::new(eff_crypto.title_ru()).color(sec_col))
+                    .on_hover_text(eff_src);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!is_off && reachable, egui::Button::new("Опросить"))
+                        .clicked()
+                    {
+                        pending_poll = Some(iot_id);
+                    }
+                    let toggle_lbl = if is_off { "Вкл." } else { "Выкл." };
+                    if ui
+                        .add_enabled(can_power_on && d.iot.registered, egui::Button::new(toggle_lbl))
+                        .clicked()
+                    {
+                        pending_toggle = Some(iot_id);
+                    }
+                });
+                ui.end_row();
+            }
+        });
+
+    if let Some(target_iot) = pending_poll {
+        match engine::iot_read_by(&mut app.topo, target_iot, Some(id)) {
+            Ok(v) => {
+                st.iot_msg = format!("Опрос: {v}");
+                app.log_line(format!("[IoT Монитор] {v}"));
+            }
+            Err(e) => {
+                st.iot_msg = format!("Ошибка опроса: {e}");
+            }
+        }
+    }
+    if let Some(target_iot) = pending_toggle {
+        match engine::iot_toggle_by(&mut app.topo, target_iot, Some(id)) {
+            Ok(v) => {
+                st.iot_msg = format!("Управление: {v}");
+                app.log_line(format!("[IoT Монитор] {v}"));
+            }
+            Err(e) => {
+                st.iot_msg = format!("Отказ управления: {e}");
+            }
+        }
+    }
+
+    // Сводный журнал аудита доступа IoT по всей топологии
+    let mut all_logs: Vec<(String, IotAccessEvent)> = Vec::new();
+    for d in app.topo.devices.values() {
+        if d.kind.is_iot() {
+            for ev in &d.iot.access_log {
+                all_logs.push((d.name.clone(), ev.clone()));
+            }
+        }
+    }
+    all_logs.sort_by_key(|(_, e)| std::cmp::Reverse(e.tick));
+
+    ui.add_space(10.0);
+    ui.separator();
+    ui.strong(format!("Журнал аудита доступа к IoT ({})", all_logs.len()));
+    if all_logs.is_empty() {
+        ui.label(
+            RichText::new("Нажмите «Опросить» или «Перекл.» на доступном IoT-устройстве — событие зафиксируется здесь.")
+                .small()
+                .color(theme::muted()),
+        );
+    } else {
+        egui::Grid::new(("iot_mon_audit", id))
+            .striped(true)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong("Тик");
+                ui.strong("IoT-узел");
+                ui.strong("Актор (ПК / Сервер)");
+                ui.strong("Действие");
+                ui.strong("Защита (СКЗИ)");
+                ui.strong("Итог");
+                ui.end_row();
+                for (dev_name, ev) in all_logs.iter().take(40) {
+                    ui.label(ev.tick.to_string());
+                    ui.label(dev_name);
+                    ui.label(format!(
+                        "{} ({})",
+                        ev.actor_name,
+                        ev.actor_ip
+                            .map(|x| x.to_string())
+                            .unwrap_or_else(|| "—".into())
+                    ));
+                    ui.label(&ev.action);
+                    ui.label(&ev.crypto_used);
+                    let col = if ev.allowed {
+                        egui::Color32::from_rgb(76, 196, 120)
+                    } else {
+                        egui::Color32::from_rgb(228, 78, 78)
+                    };
+                    ui.label(RichText::new(if ev.allowed { "OK" } else { "ОТКАЗ" }).color(col));
+                    ui.end_row();
+                }
+            });
     }
 }

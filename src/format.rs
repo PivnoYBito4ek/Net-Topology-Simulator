@@ -276,6 +276,33 @@ pub fn save(topo: &Topology) -> String {
             opt(d.snmp.host.map(|h| h.to_string())),
             d.snmp.version
         ));
+        for (comm, acc) in &d.snmp.communities {
+            if !(comm == &d.snmp.community && acc == &d.snmp.access) {
+                out.push_str(&format!("SNMP_COMM|{}|{}|{}\n", d.id, enc(comm), acc));
+            }
+        }
+        for (hip, ver, comm) in &d.snmp.trap_hosts {
+            out.push_str(&format!(
+                "SNMP_HOST|{}|{}|{}|{}\n",
+                d.id,
+                hip,
+                enc(ver),
+                enc(comm)
+            ));
+        }
+        let default_mgr_en = d.kind.category() == Category::EndDevices;
+        if d.snmp_manager.enabled != default_mgr_en
+            || d.snmp_manager.port != 162
+            || !d.snmp_manager.community_filter.is_empty()
+        {
+            out.push_str(&format!(
+                "SNMP_MGR|{}|{}|{}|{}\n",
+                d.id,
+                if d.snmp_manager.enabled { 1 } else { 0 },
+                d.snmp_manager.port,
+                enc(&d.snmp_manager.community_filter)
+            ));
+        }
         out.push_str(&format!(
             "OSPF|{}|{}|{}|{}|{}\n",
             d.id,
@@ -438,10 +465,11 @@ pub fn save(topo: &Topology) -> String {
                 pairs(&d.server.aaa.users)
             ));
             out.push_str(&format!(
-                "IOTS|{}|{}|{}\n",
+                "IOTS|{}|{}|{}|{}\n",
                 d.id,
                 if d.server.iot.enabled { 1 } else { 0 },
-                if d.server.iot.remote_api { 1 } else { 0 }
+                if d.server.iot.remote_api { 1 } else { 0 },
+                d.server.iot.crypto_mode.key()
             ));
         }
         if d.nat.enabled || !d.nat.inside.is_empty() || !d.nat.outside.is_empty() {
@@ -467,17 +495,79 @@ pub fn save(topo: &Topology) -> String {
             ));
         }
         if d.kind.is_iot() || d.kind.is_iot_gateway() {
-            if d.iot.server.is_some() || d.iot.registered || !d.iot.thing.is_empty() {
+            if d.iot.server.is_some()
+                || d.iot.registered
+                || !d.iot.thing.is_empty()
+                || d.iot.crypto_mode != IotCryptoMode::None
+            {
                 out.push_str(&format!(
-                    "IOT|{}|{}|{}|{}|{}|{}\n",
+                    "IOT|{}|{}|{}|{}|{}|{}|{}\n",
                     d.id,
                     opt(d.iot.server.map(|x| x.to_string())),
                     if d.iot.registered { 1 } else { 0 },
                     if d.iot.remote_control { 1 } else { 0 },
                     enc(&d.iot.state),
-                    enc(&d.iot.thing)
+                    enc(&d.iot.thing),
+                    d.iot.crypto_mode.key()
                 ));
             }
+        }
+        let sec = &d.security;
+        if d.kind.is_security()
+            || sec.dhcp_snooping
+            || sec.dai_enabled
+            || sec.port_security
+            || sec.urpf_enabled
+            || sec.ips_enabled
+            || sec.ips_inline_block
+            || sec.gost_class != "КС1"
+            || sec.security_zone != "Trust"
+        {
+            out.push_str(&format!(
+                "SEC|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                d.id,
+                if sec.dhcp_snooping { 1 } else { 0 },
+                if sec.dai_enabled { 1 } else { 0 },
+                if sec.port_security { 1 } else { 0 },
+                if sec.urpf_enabled { 1 } else { 0 },
+                if sec.ips_enabled { 1 } else { 0 },
+                if sec.ips_inline_block { 1 } else { 0 },
+                enc(&sec.gost_class),
+                enc(&sec.gost_cipher),
+                enc(&sec.security_zone),
+            ));
+        }
+        for ev in &d.iot.access_log {
+            out.push_str(&format!(
+                "IOTLOG|{}|0|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                d.id,
+                ev.tick,
+                opt(ev.actor_dev.map(|x| x.to_string())),
+                enc(&ev.actor_name),
+                opt(ev.actor_ip.map(|x| x.to_string())),
+                enc(&ev.actor_mac),
+                enc(&ev.action),
+                enc(&ev.protocol),
+                enc(&ev.crypto_used),
+                if ev.allowed { 1 } else { 0 },
+                enc(&ev.reason),
+            ));
+        }
+        for ev in &d.server.iot.access_log {
+            out.push_str(&format!(
+                "IOTLOG|{}|1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                d.id,
+                ev.tick,
+                opt(ev.actor_dev.map(|x| x.to_string())),
+                enc(&ev.actor_name),
+                opt(ev.actor_ip.map(|x| x.to_string())),
+                enc(&ev.actor_mac),
+                enc(&ev.action),
+                enc(&ev.protocol),
+                enc(&ev.crypto_used),
+                if ev.allowed { 1 } else { 0 },
+                enc(&ev.reason),
+            ));
         }
         if !d.program.is_empty() {
             out.push_str(&format!("PROG|{}|{}\n", d.id, enc(&d.program)));
@@ -485,6 +575,35 @@ pub fn save(topo: &Topology) -> String {
         if let Some(saved) = &d.saved_config {
             out.push_str(&format!("SAVED|{}|{}\n", d.id, enc(saved)));
         }
+    }
+    for ev in &topo.siem_events {
+        out.push_str(&format!(
+            "SIEM|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            ev.id,
+            ev.tick,
+            enc(&ev.severity),
+            enc(&ev.source_dev),
+            enc(&ev.target_dev),
+            enc(&ev.category),
+            if ev.blocked { 1 } else { 0 },
+            enc(&ev.blocker),
+            enc(&ev.details),
+        ));
+    }
+    for fl in &topo.flow_log {
+        out.push_str(&format!(
+            "FLOW|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            fl.id,
+            enc(&fl.src_name),
+            enc(&fl.src_ip),
+            enc(&fl.dst_name),
+            enc(&fl.dst_ip),
+            enc(&fl.proto),
+            opt(fl.port.map(|p| p.to_string())),
+            enc(&fl.action),
+            fl.hops,
+            fl.bytes,
+        ));
     }
     for l in &topo.links {
         out.push_str(&format!(
@@ -733,6 +852,40 @@ pub fn load(text: &str) -> Result<Topology, String> {
                     dev.snmp.version = f[9].to_string();
                 }
             }
+            "SNMP_COMM" => {
+                if f.len() >= 4 {
+                    let dev_id: DevId = f[1].parse().unwrap_or(0);
+                    if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                        let c = dec(f[2]);
+                        let a = f[3].to_string();
+                        if !dev.snmp.communities.iter().any(|(x, _)| x == &c) {
+                            dev.snmp.communities.push((c, a));
+                        }
+                    }
+                }
+            }
+            "SNMP_HOST" => {
+                if f.len() >= 5 {
+                    let dev_id: DevId = f[1].parse().unwrap_or(0);
+                    if let (Some(dev), Some(ip)) = (topo.devices.get_mut(&dev_id), parse_ip(f[2])) {
+                        let ver = dec(f[3]);
+                        let comm = dec(f[4]);
+                        if !dev.snmp.trap_hosts.iter().any(|(x, _, _)| *x == ip) {
+                            dev.snmp.trap_hosts.push((ip, ver, comm));
+                        }
+                    }
+                }
+            }
+            "SNMP_MGR" => {
+                if f.len() >= 5 {
+                    let dev_id: DevId = f[1].parse().unwrap_or(0);
+                    if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                        dev.snmp_manager.enabled = f[2] == "1";
+                        dev.snmp_manager.port = f[3].parse().unwrap_or(162);
+                        dev.snmp_manager.community_filter = dec(f[4]);
+                    }
+                }
+            }
             "RIP" => {
                 let dev_id: DevId = f[1].parse().unwrap_or(0);
                 if let Some(dev) = topo.devices.get_mut(&dev_id) {
@@ -881,6 +1034,9 @@ pub fn load(text: &str) -> Result<Topology, String> {
                 if let Some(dev) = topo.devices.get_mut(&dev_id) {
                     dev.server.iot.enabled = f[2] == "1";
                     dev.server.iot.remote_api = f[3] == "1";
+                    if let Some(cm) = f.get(4) {
+                        dev.server.iot.crypto_mode = IotCryptoMode::from_key(cm);
+                    }
                 }
             }
             "IOT" => {
@@ -891,6 +1047,85 @@ pub fn load(text: &str) -> Result<Topology, String> {
                     dev.iot.remote_control = f[4] == "1";
                     dev.iot.state = dec(f[5]);
                     dev.iot.thing = dec(f[6]);
+                    if let Some(cm) = f.get(7) {
+                        dev.iot.crypto_mode = IotCryptoMode::from_key(cm);
+                    }
+                }
+            }
+            "SEC" => {
+                let dev_id: DevId = f[1].parse().unwrap_or(0);
+                if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                    if f.len() >= 11 {
+                        dev.security.dhcp_snooping = f[2] == "1";
+                        dev.security.dai_enabled = f[3] == "1";
+                        dev.security.port_security = f[4] == "1";
+                        dev.security.urpf_enabled = f[5] == "1";
+                        dev.security.ips_enabled = f[6] == "1";
+                        dev.security.ips_inline_block = f[7] == "1";
+                        dev.security.gost_class = dec(f[8]);
+                        dev.security.gost_cipher = dec(f[9]);
+                        dev.security.security_zone = dec(f[10]);
+                    }
+                }
+            }
+            "IOTLOG" => {
+                if f.len() >= 13 {
+                    let dev_id: DevId = f[1].parse().unwrap_or(0);
+                    let is_srv = f[2] == "1";
+                    let tick: u64 = f[3].parse().unwrap_or(0);
+                    let ev = IotAccessEvent {
+                        tick,
+                        actor_dev: unopt(f[4]).and_then(|s| s.parse::<DevId>().ok()),
+                        actor_name: dec(f[5]),
+                        actor_ip: unopt(f[6]).and_then(|s| parse_ip(&s)),
+                        actor_mac: dec(f[7]),
+                        action: dec(f[8]),
+                        protocol: dec(f[9]),
+                        crypto_used: dec(f[10]),
+                        allowed: f[11] == "1",
+                        reason: dec(f[12]),
+                    };
+                    topo.security_tick = topo.security_tick.max(tick);
+                    if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                        if is_srv {
+                            dev.server.iot.access_log.push(ev);
+                        } else {
+                            dev.iot.access_log.push(ev);
+                        }
+                    }
+                }
+            }
+            "SIEM" => {
+                if f.len() >= 10 {
+                    let tick: u64 = f[2].parse().unwrap_or(0);
+                    topo.security_tick = topo.security_tick.max(tick);
+                    topo.siem_events.push(SiemEvent {
+                        id: f[1].parse().unwrap_or(1),
+                        tick,
+                        severity: dec(f[3]),
+                        source_dev: dec(f[4]),
+                        target_dev: dec(f[5]),
+                        category: dec(f[6]),
+                        blocked: f[7] == "1",
+                        blocker: dec(f[8]),
+                        details: dec(f[9]),
+                    });
+                }
+            }
+            "FLOW" => {
+                if f.len() >= 11 {
+                    topo.flow_log.push(FlowRecord {
+                        id: f[1].parse().unwrap_or(1),
+                        src_name: dec(f[2]),
+                        src_ip: dec(f[3]),
+                        dst_name: dec(f[4]),
+                        dst_ip: dec(f[5]),
+                        proto: dec(f[6]),
+                        port: unopt(f[7]).and_then(|s| s.parse::<u16>().ok()),
+                        action: dec(f[8]),
+                        hops: f[9].parse().unwrap_or(0),
+                        bytes: f[10].parse().unwrap_or(0),
+                    });
                 }
             }
             "OSPF" => {

@@ -184,35 +184,19 @@ assets/        иконка приложения
 git/           архив релизов
 ```
 
-## Linux и портирование
+## Поддерживаемые платформы и установка
 
-Проект пишется на Rust и egui, поэтому ядро (модель, движок, CLI, формат
-проекта) платформенно-независимое. Статус портов:
+Проект написан на Rust и `egui`/`eframe` с единой кроссплатформенной темой и шрифтами для Windows и Linux:
 
-| Платформа | Сборка | Примечание |
+| Платформа | Формат поставки | Установка / Запуск |
 |---|---|---|
-| Windows 10/11 x64 | готово | основная поставка, `NTS.exe` |
-| Linux x86_64 | собирается в CI | GUI на egui/winit; файловые диалоги через GTK3 (rfd) |
-| macOS | не проверялась | тот же код, нужен macOS-runner |
+| **Windows 10/11 (x64)** | `NTS-Setup.exe` / `NTS.exe` | Запустите установщик `NTS-Setup.exe` (или портативный `NTS.exe`) |
+| **Linux (универсальный)** | `NTS-1.5.0-x86_64.AppImage` | `chmod +x NTS-1.5.0-x86_64.AppImage && ./NTS-1.5.0-x86_64.AppImage` |
+| **Debian / Ubuntu / Mint** | `nts_1.5.0_amd64.deb` | `sudo apt install ./nts_1.5.0_amd64.deb` |
+| **Fedora / RHEL / openSUSE** | `nts-1.5.0-1.x86_64.rpm` | `sudo dnf install -y --disablerepo=fedora-cisco-openh264 ./nts-1.5.0-1.x86_64.rpm` |
+| **Arch Linux / Manjaro (AUR)** | `PKGBUILD` / `.SRCINFO` / `.pkg.tar.zst` | `sudo pacman -U nts-1.5.0-1-x86_64.pkg.tar.zst` или сборка через `makepkg -si` в `packaging/` |
 
-Сборки Windows и Linux проверяются в GitHub Actions: компиляция, тесты
-и упаковка (.deb и tarball для Debian/Ubuntu, RPM для Fedora, сборка
-в Arch-контейнере, Nix flake — ручным запуском).
-
-Планы упаковки по дистрибутивам:
-
-- **Debian/Ubuntu** — пакет `.deb` (cargo-deb или ручной `dpkg-deb`),
-  зависимости: `libgtk-3-0`, OpenGL/EGL, `libxkbcommon`, Wayland/X11;
-- **Fedora** — пакет `.rpm`, зависимости аналогичны, сборка через
-  cargo с vendoring крейтов под правила Fedora;
-- **Arch Linux** — PKGBUILD для AUR: `cargo build --release`, зависимости
-  `gtk3`, `libgl`, `libxkbcommon`, `wayland`/`xorg-x11` библиотеки winit;
-- **NixOS** — `flake.nix` на `rustPlatform.buildRustPackage` с
-  `gtk3`, Mesa/OpenGL и Wayland/X11 библиотеками из nixpkgs; это самый
-  аккуратный путь, потому что все нативные зависимости объявляются явно.
-
-Проверка сборки Windows и Linux выполняется GitHub Actions
-(`.github/workflows/build.yml`) при каждом push.
+Все готовые пакеты и демонстрационные топологии (`.ept`) публикуются в разделе **GitHub Releases**.
 
 ## Contributors
 

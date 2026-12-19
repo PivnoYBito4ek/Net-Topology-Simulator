@@ -1,0 +1,24 @@
+pkgbase = nts
+	pkgdesc = Net Topology Simulator (NTS) — симулятор сетей с открытым исходным кодом (L2/L3, СЗИ, ИБ, IoT, SNMP)
+	pkgver = 1.5.0
+	pkgrel = 1
+	url = https://github.com/PivnoYBito4ek/Net-Topology-Simulator
+	arch = x86_64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	makedepends = rust
+	makedepends = pkgconf
+	makedepends = gtk3
+	makedepends = git
+	depends = gtk3
+	depends = libglvnd
+	depends = libxkbcommon
+	depends = wayland
+	depends = libx11
+	depends = libxcursor
+	depends = libxrandr
+	depends = libxi
+	source = nts-1.5.0.tar.gz::https://github.com/PivnoYBito4ek/Net-Topology-Simulator/archive/refs/tags/v1.5.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = nts

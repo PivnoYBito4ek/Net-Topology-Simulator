@@ -81,7 +81,43 @@ pub fn draw(
         DevKind::IotLight => draw_light(painter, rect, c, s),
         DevKind::HomeGateway => draw_gateway(painter, rect, c, s),
         DevKind::WifiRouter => draw_ap(painter, rect, c, s),
+        DevKind::Ngfw => draw_security_box(painter, rect, c, s, "NGFW"),
+        DevKind::CryptoGateway => draw_security_box(painter, rect, c, s, "ГОСТ"),
+        DevKind::IdsIps => draw_security_box(painter, rect, c, s, "IPS"),
+        DevKind::SiemServer => draw_security_box(painter, rect, c, s, "SIEM"),
+        DevKind::AaaServer => draw_security_box(painter, rect, c, s, "AAA"),
     }
+}
+
+fn draw_security_box(painter: &Painter, rect: Rect, c: Color32, s: f32, tag: &str) {
+    let body = rect.shrink2(Vec2::new(6.0 * s, 8.0 * s));
+    painter.rect_filled(body, CornerRadius::same(8), Color32::from_rgb(32, 36, 48));
+    painter.rect_stroke(body, CornerRadius::same(8), Stroke::new(1.8 * s, c), StrokeKind::Inside);
+    // Контур щита внутри
+    let cx = body.center().x;
+    let cy = body.center().y - 3.0 * s;
+    let w = 13.0 * s;
+    let h = 15.0 * s;
+    let shield = vec![
+        Pos2::new(cx, cy - h),
+        Pos2::new(cx + w, cy - h * 0.55),
+        Pos2::new(cx + w * 0.78, cy + h * 0.45),
+        Pos2::new(cx, cy + h),
+        Pos2::new(cx - w * 0.78, cy + h * 0.45),
+        Pos2::new(cx - w, cy - h * 0.55),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        shield,
+        c.gamma_multiply(0.28),
+        Stroke::new(1.5 * s, c),
+    ));
+    painter.text(
+        Pos2::new(cx, body.bottom() - 9.0 * s),
+        egui::Align2::CENTER_CENTER,
+        tag,
+        egui::FontId::proportional((10.5 * s).clamp(8.0, 14.0)),
+        Color32::WHITE,
+    );
 }
 
 fn draw_router(painter: &Painter, rect: Rect, c: Color32, s: f32) {

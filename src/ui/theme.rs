@@ -194,6 +194,15 @@ pub fn surface2() -> Color32 {
 
 pub fn install(ctx: &Context, theme: u8, accent: u8, scale: f32, density: f32) {
     install_fonts(ctx);
+    // Отключаем наследование системной темы ОС (KDE Plasma / Windows),
+    // чтобы дизайн NTS был единым на Linux и Windows.
+    ctx.options_mut(|o| {
+        o.theme_preference = if theme == 1 {
+            egui::ThemePreference::Light
+        } else {
+            egui::ThemePreference::Dark
+        };
+    });
     let p = palette(theme, accent);
     set_palette(p);
 
@@ -256,20 +265,56 @@ fn install_fonts(ctx: &Context) {
         }
         false
     };
-    let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let ui_ok = add("segoe", &format!("{win}\\Fonts\\segoeui.ttf"))
-        || add("segoe", &format!("{win}\\Fonts\\tahoma.ttf"));
-    let mono_ok = add("consola", &format!("{win}\\Fonts\\consola.ttf"))
-        || add("consola", &format!("{win}\\Fonts\\cour.ttf"));
+
+    #[cfg(windows)]
+    let (ui_ok, mono_ok) = {
+        let win = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let ui = add("nts_ui", &format!("{win}\\Fonts\\segoeui.ttf"))
+            || add("nts_ui", &format!("{win}\\Fonts\\tahoma.ttf"))
+            || add("nts_ui", &format!("{win}\\Fonts\\arial.ttf"));
+        let mono = add("nts_mono", &format!("{win}\\Fonts\\consola.ttf"))
+            || add("nts_mono", &format!("{win}\\Fonts\\lucon.ttf"))
+            || add("nts_mono", &format!("{win}\\Fonts\\cour.ttf"));
+        (ui, mono)
+    };
+
+    #[cfg(not(windows))]
+    let (ui_ok, mono_ok) = {
+        // Единые системные sans/mono шрифты для Fedora KDE Plasma, Ubuntu, Arch, Debian
+        let ui_paths = [
+            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ];
+        let mono_paths = [
+            "/usr/share/fonts/jetbrains-mono-fonts/JetBrainsMono-Regular.ttf",
+            "/usr/share/fonts/hack-fonts/Hack-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ];
+        let ui = ui_paths.iter().any(|p| add("nts_ui", p));
+        let mono = mono_paths.iter().any(|p| add("nts_mono", p));
+        (ui, mono)
+    };
 
     if ui_ok {
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "segoe".to_string());
+            list.insert(0, "nts_ui".to_string());
         }
     }
     if mono_ok {
         if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-            list.insert(0, "consola".to_string());
+            list.insert(0, "nts_mono".to_string());
         }
     }
     ctx.set_fonts(fonts);

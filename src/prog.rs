@@ -96,6 +96,7 @@ fn parse(line: &str) -> Cmd {
 pub fn run(topo: &Topology, dev: DevId, code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut steps = 0u32;
+    let mut pings = 0u32;
     for (i, raw) in code.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -109,6 +110,11 @@ pub fn run(topo: &Topology, dev: DevId, code: &str) -> Vec<String> {
         match parse(line) {
             Cmd::Print(s) => out.push(s),
             Cmd::Ping(ip) => {
+                pings += 1;
+                if pings > 20 {
+                    out.push("! превышен лимит ping в одном скрипте (20)".to_string());
+                    break;
+                }
                 let r = engine::simulate_ping(topo, dev, ip, None);
                 if r.success {
                     out.push(format!("ping {ip}: ok, {} мс", r.rtt_ms.max(1)));

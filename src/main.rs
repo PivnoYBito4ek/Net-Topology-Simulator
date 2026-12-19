@@ -13,7 +13,9 @@ mod format;
 mod model;
 mod pcap;
 mod prog;
+mod security;
 mod settings;
+mod snmp;
 mod ui;
 
 use std::path::PathBuf;
@@ -25,6 +27,8 @@ fn main() -> eframe::Result {
     let mut save_nat_demo: Option<PathBuf> = None;
     let mut save_pcchain_demo: Option<PathBuf> = None;
     let mut save_vpn_demo: Option<PathBuf> = None;
+    let mut save_snmp_demo: Option<PathBuf> = None;
+    let mut save_mirror_vpn_demo: Option<PathBuf> = None;
     let mut save_bridge_demo: Option<PathBuf> = None;
     let mut open: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
@@ -43,6 +47,10 @@ fn main() -> eframe::Result {
             save_pcchain_demo = args.next().map(PathBuf::from);
         } else if a == "--save-vpn-demo" {
             save_vpn_demo = args.next().map(PathBuf::from);
+        } else if a == "--save-snmp-demo" {
+            save_snmp_demo = args.next().map(PathBuf::from);
+        } else if a == "--save-mirror-vpn-demo" {
+            save_mirror_vpn_demo = args.next().map(PathBuf::from);
         } else if a == "--open" {
             open = args.next().map(PathBuf::from);
         } else if a.to_ascii_lowercase().ends_with(".ept") {
@@ -55,6 +63,26 @@ fn main() -> eframe::Result {
         let text = format::save(&topo);
         if let Err(e) = std::fs::write(&path, text) {
             eprintln!("Не удалось сохранить Media Bridge демо: {e}");
+            std::process::exit(1);
+        }
+        println!("Сохранено: {}", path.display());
+        return Ok(());
+    }
+    if let Some(path) = save_mirror_vpn_demo {
+        let topo = ui::demo_mirror_vpn_bridge_topology();
+        let text = format::save(&topo);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("Не удалось сохранить зеркальное VPN+Bridge демо: {e}");
+            std::process::exit(1);
+        }
+        println!("Сохранено: {}", path.display());
+        return Ok(());
+    }
+    if let Some(path) = save_snmp_demo {
+        let topo = ui::demo_snmp_topology();
+        let text = format::save(&topo);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("Не удалось сохранить SNMP демо: {e}");
             std::process::exit(1);
         }
         println!("Сохранено: {}", path.display());

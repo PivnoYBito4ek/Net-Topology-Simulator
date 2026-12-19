@@ -4,6 +4,7 @@
 pub mod canvas;
 pub mod device;
 pub mod icons;
+pub mod security;
 pub mod terminal;
 pub mod wifi;
 pub mod theme;
@@ -20,7 +21,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "Net Topology Simulator (NTS)";
-pub const APP_VERSION: &str = "1.4.9";
+pub const APP_VERSION: &str = "1.5.0";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -78,6 +79,7 @@ pub struct PduRecord {
     pub fail_hop: Option<usize>,
     pub fail_reason: String,
     pub hops: Vec<String>,
+    pub snmp: Option<SnmpNetEvent>,
 }
 
 pub fn sim_protocol_list() -> Vec<(String, bool)> {
@@ -102,6 +104,64 @@ fn pseudo_hex(seed: u32, bytes: usize) -> String {
         s.push_str(&format!("{:02X} ", (x >> 16) & 0xff));
     }
     s.trim().to_string()
+}
+
+/// Вычисляет состояние шифрования IPsec на конкретном хопе (входящем и исходящем)
+/// для текущего плеча (прямого или обратного):
+/// - до шифрующего маршрутизатора: (false, false)
+/// - на шифрующем маршрутизаторе: (false, true) — вошёл открытым, вышел зашифрованным ESP
+/// - на транзите между маршрутизаторами (Media Bridge и др.): (true, true) — полностью зашифрован
+/// - на расшифровывающем маршрутизаторе: (true, false) — вошёл зашифрованным ESP, вышел открытым
+/// - после расшифровывающего маршрутизатора: (false, false) — снова открытый пакет в LAN.
+fn ipsec_hop_state(
+    topo: &Topology,
+    path: &[DevId],
+    hop: usize,
+    encrypted: bool,
+) -> (bool, bool, Option<(Device, CryptoMap)>) {
+    if !encrypted || path.is_empty() {
+        return (false, false, None);
+    }
+    let has_repeat = path.len() >= 3
+        && path.iter().any(|id| path.iter().filter(|x| **x == *id).count() > 1);
+    let dst_idx = if has_repeat {
+        path.len() / 2
+    } else {
+        path.len().saturating_sub(1)
+    };
+    let (leg_start, leg_end) = if has_repeat && hop > dst_idx {
+        (dst_idx, path.len() - 1)
+    } else {
+        (0, dst_idx.min(path.len() - 1))
+    };
+
+    let crypto_hops: Vec<usize> = (leg_start..=leg_end)
+        .filter(|&i| {
+            topo.device(path[i])
+                .map(|d| d.ipsec.maps.iter().any(|m| m.enabled))
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if crypto_hops.is_empty() {
+        return (false, false, None);
+    }
+    let enc_hop = crypto_hops[0];
+    let dec_hop = *crypto_hops.last().unwrap();
+    let enc_dev_and_map = topo.device(path[enc_hop]).and_then(|d| {
+        let m = d.ipsec.maps.iter().find(|m| m.enabled)?;
+        Some((d.clone(), m.clone()))
+    });
+
+    if enc_hop == dec_hop {
+        // Только один крипто-маршрутизатор на плече (например, обрыв на полпути).
+        let in_enc = hop > enc_hop;
+        let out_enc = hop >= enc_hop;
+        return (in_enc, out_enc, enc_dev_and_map);
+    }
+    let in_enc = hop > enc_hop && hop <= dec_hop;
+    let out_enc = hop >= enc_hop && hop < dec_hop;
+    (in_enc, out_enc, enc_dev_and_map)
 }
 
 fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> PacketInfoData {
@@ -213,22 +273,32 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
         ));
     }
 
-    // IPsec: внешний IP + ESP; расшифровка — на устройстве с crypto map
-    let ipsec_dev = path.iter().find_map(|id| {
-        let d = app.topo.device(*id)?;
-        let m = d.ipsec.maps.iter().find(|m| m.enabled)?;
-        Some((d.clone(), m.clone()))
-    });
-    let decrypted_here = dev
-        .map(|d| d.ipsec.maps.iter().any(|m| m.enabled))
-        .unwrap_or(false);
-    if rec.encrypted {
-        if let Some((peer_dev, map)) = &ipsec_dev {
-            let outer_src = peer_dev
-                .l3_ifaces()
-                .first()
-                .map(|(_, n)| n.addr)
+    // IPsec: точное пошаговое состояние шифрования (входящий / исходящий пакет на текущем хопе).
+    let (in_encrypted, out_encrypted, ipsec_dev) =
+        ipsec_hop_state(&app.topo, path, hop, rec.encrypted);
+    let encrypted_transit = in_encrypted && out_encrypted;
+    let encrypting_here = !in_encrypted && out_encrypted;
+    let decrypting_here = in_encrypted && !out_encrypted;
+    let any_ipsec_here = in_encrypted || out_encrypted;
+
+    let outer_pair: Option<(Ipv4Addr, Ipv4Addr)> = if any_ipsec_here {
+        ipsec_dev.as_ref().map(|(pd, map)| {
+            let osrc = pd
+                .tunnels
+                .iter()
+                .find(|t| t.enabled)
+                .and_then(|t| t.source)
+                .or_else(|| pd.l3_ifaces().first().map(|(_, n)| n.addr))
                 .unwrap_or(src_ip);
+            (osrc, map.peer)
+        })
+    } else {
+        None
+    };
+
+    if any_ipsec_here {
+        if let Some((_, map)) = &ipsec_dev {
+            let (outer_src, outer_dst) = outer_pair.unwrap_or((src_ip, map.peer));
             layers.push((
                 "IPv4 (внешний, IPsec-туннель)".to_string(),
                 vec![
@@ -237,7 +307,7 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
                     ("TTL".into(), (255usize.saturating_sub(hop)).to_string()),
                     ("PROTOCOL".into(), "50 (ESP)".into()),
                     ("SRC IP".into(), outer_src.to_string()),
-                    ("DST IP".into(), map.peer.to_string()),
+                    ("DST IP".into(), outer_dst.to_string()),
                     ("HEADER CHECKSUM".into(), pseudo_checksum(u32::from(outer_src))),
                 ],
             ));
@@ -247,7 +317,7 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
                 vec![
                     ("SPI".into(), format!("0x{:08X}", seed)),
                     ("SEQ NUMBER".into(), seq.to_string()),
-                    ("Криптография".into(), format!("{} · peer {}", map.transform, map.peer)),
+                    ("Криптография".into(), format!("{} · peer {}", map.transform, outer_dst)),
                     ("Ключ (PSK)".into(), "*****".into()),
                     ("DATA (зашифрованная полезная нагрузка)".into(), pseudo_hex(seed, 24)),
                     ("ICV".into(), pseudo_checksum(seed ^ 0xE59)),
@@ -257,7 +327,7 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
     }
 
     // GRE
-    if rec.tunnel {
+    if rec.tunnel && any_ipsec_here {
         if let Some(d) = dev {
             if let Some(tun) = d.tunnels.iter().find(|t| t.enabled) {
                 layers.push((
@@ -300,15 +370,31 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
             ],
         ));
     }
-    let inner_encrypted = rec.encrypted && !decrypted_here;
+    let inner_encrypted = encrypted_transit;
     if !inner_encrypted && !rec.text.starts_with("ARP") {
-        let proto = if is_call { "17 (UDP)" } else { "1 (ICMP)" };
+        let is_snmp = rec.snmp.is_some();
+        let txt_up = rec.text.to_ascii_uppercase();
+        let is_http = txt_up.contains("HTTP") || txt_up.contains("TCP");
+        let is_dns = txt_up.contains("DNS");
+        let is_dhcp = txt_up.contains("DHCP");
+        let is_ospf = txt_up.contains("OSPF");
+        let is_rip = txt_up.contains("RIP");
+        let is_iot = txt_up.contains("IOT");
+        let proto = if is_ospf {
+            "89 (OSPF)"
+        } else if is_http || is_iot {
+            "6 (TCP)"
+        } else if is_call || is_snmp || is_dns || is_dhcp || is_rip {
+            "17 (UDP)"
+        } else {
+            "1 (ICMP)"
+        };
         layers.push((
             "IPv4".to_string(),
             vec![
                 ("VER".into(), "4".into()),
                 ("IHL".into(), "5".into()),
-                ("TOTAL LENGTH".into(), if is_call { "64".into() } else { "52".into() }),
+                ("TOTAL LENGTH".into(), if is_snmp { "96".into() } else if is_http { "128".into() } else if is_call { "64".into() } else { "52".into() }),
                 ("TTL".into(), (255usize.saturating_sub(hop)).to_string()),
                 ("PROTOCOL".into(), proto.into()),
                 ("SRC IP".into(), src_ip.to_string()),
@@ -318,7 +404,120 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
                 ("FRAGMENT OFFSET".into(), "0x0000".into()),
             ],
         ));
-        if is_call {
+        if let Some(sn) = &rec.snmp {
+            let (sport, dport) = if return_leg {
+                (sn.dst_port, sn.src_port)
+            } else {
+                (sn.src_port, sn.dst_port)
+            };
+            let pdu_kind = if return_leg {
+                "GetResponse".to_string()
+            } else {
+                sn.pdu_type.clone()
+            };
+            layers.push((
+                "UDP".to_string(),
+                vec![
+                    ("SRC PORT".into(), sport.to_string()),
+                    (
+                        "DST PORT".into(),
+                        if dport == 161 {
+                            "161 (SNMP Agent)".into()
+                        } else if dport == 162 {
+                            "162 (SNMP Trap Receiver)".into()
+                        } else {
+                            dport.to_string()
+                        },
+                    ),
+                    ("LENGTH".into(), "76".into()),
+                    ("CHECKSUM".into(), pseudo_checksum(seq as u32 ^ dport as u32)),
+                ],
+            ));
+            layers.push((
+                "SNMP".to_string(),
+                vec![
+                    ("VERSION".into(), format!("SNMPv{}", sn.version)),
+                    ("COMMUNITY".into(), sn.community.clone()),
+                    ("PDU TYPE".into(), pdu_kind),
+                    ("REQUEST ID".into(), format!("0x{:04X}", 0x1610u32 ^ seq as u32)),
+                    ("ERROR STATUS".into(), if sn.success { "0 (noError)".into() } else { sn.fail_reason.clone() }),
+                    ("OID / TRAP".into(), sn.oid_summary.clone()),
+                    ("VARBIND / VALUE".into(), sn.value_summary.clone()),
+                ],
+            ));
+        } else if is_http || is_iot {
+            let dport = if txt_up.contains("HTTPS") || txt_up.contains("TLS") || txt_up.contains("ГОСТ") {
+                "443 (HTTPS / TLS)"
+            } else {
+                "80 (HTTP)"
+            };
+            layers.push((
+                "TCP".to_string(),
+                vec![
+                    ("SRC PORT".into(), (49152 + (seq % 1000)).to_string()),
+                    ("DST PORT".into(), dport.into()),
+                    ("FLAGS".into(), if return_leg { "SYN, ACK (0x12)".into() } else { "SYN / PSH, ACK".into() }),
+                    ("SEQ NUMBER".into(), (1000 + seq as u32 * 64).to_string()),
+                    ("WINDOW".into(), "65535".into()),
+                ],
+            ));
+            layers.push((
+                if is_iot { "IoT Application / СКЗИ".into() } else { "HTTP / L7".into() },
+                vec![
+                    ("PAYLOAD".into(), rec.text.clone()),
+                    ("CRYPTO".into(), if dport.contains("443") { "Зашифровано (TLS / СКЗИ ГОСТ)".into() } else { "Открытый текст".into() }),
+                ],
+            ));
+        } else if is_dns {
+            layers.push((
+                "UDP".to_string(),
+                vec![
+                    ("SRC PORT".into(), "53120".into()),
+                    ("DST PORT".into(), "53 (DNS)".into()),
+                    ("LENGTH".into(), "48".into()),
+                ],
+            ));
+            layers.push((
+                "DNS".to_string(),
+                vec![
+                    ("TYPE".into(), if return_leg { "Standard query response (A)".into() } else { "Standard query (A)".into() }),
+                    ("QUERY".into(), rec.text.clone()),
+                ],
+            ));
+        } else if is_dhcp {
+            layers.push((
+                "UDP".to_string(),
+                vec![
+                    ("SRC PORT".into(), "68 (BOOTP Client)".into()),
+                    ("DST PORT".into(), "67 (BOOTP Server)".into()),
+                    ("LENGTH".into(), "308".into()),
+                ],
+            ));
+            layers.push((
+                "DHCP (DORA)".to_string(),
+                vec![
+                    ("MESSAGE".into(), if return_leg { "DHCP Offer / ACK".into() } else { "DHCP Discover / Request".into() }),
+                    ("INFO".into(), rec.text.clone()),
+                ],
+            ));
+        } else if is_ospf {
+            layers.push((
+                "OSPFv2".to_string(),
+                vec![
+                    ("TYPE".into(), "Hello / LSA Update".into()),
+                    ("AREA".into(), "0.0.0.0".into()),
+                    ("MULTICAST".into(), "224.0.0.5 (AllSPFRouters)".into()),
+                ],
+            ));
+        } else if is_rip {
+            layers.push((
+                "UDP / RIPv2".to_string(),
+                vec![
+                    ("SRC/DST PORT".into(), "520 → 520".into()),
+                    ("MULTICAST".into(), "224.0.0.9".into()),
+                ],
+            ));
+        } else if is_call {
             layers.push((
                 "UDP".to_string(),
                 vec![
@@ -359,16 +558,23 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
     }
 
     let mut notes: Vec<String> = Vec::new();
-    if rec.encrypted {
-        notes.push(if decrypted_here {
-            "IPsec: на этом устройстве ESP расшифрован (crypto map применён), далее — внутренний IP/ICMP."
-                .to_string()
-        } else {
-            "IPsec: пакет идёт в зашифрованном виде ESP — полезная нагрузка показана как есть в канале."
-                .to_string()
-        });
+    if encrypting_here {
+        notes.push(
+            "IPsec: пакет пришёл из LAN в открытом виде, зашифрован ESP на этом маршрутизаторе и уходит в защищённый туннель."
+                .to_string(),
+        );
+    } else if encrypted_transit {
+        notes.push(
+            "IPsec: пакет идёт в зашифрованном виде ESP — внутренние IP/ICMP скрыты до расшифровки на ответном маршрутизаторе."
+                .to_string(),
+        );
+    } else if decrypting_here {
+        notes.push(
+            "IPsec: пакет прибыл зашифрованным (ESP), расшифрован на этом маршрутизаторе и далее идёт в LAN в открытом виде."
+                .to_string(),
+        );
     }
-    if rec.tunnel {
+    if rec.tunnel && any_ipsec_here {
         notes.push("GRE: внутренний пакет инкапсулирован во внешний IPv4.".to_string());
     }
     if !rec.nat.is_empty() && dev.map(|d| d.nat.enabled).unwrap_or(false) {
@@ -405,19 +611,6 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
     } else {
         String::new()
     };
-    // Зашифрованный транзит: пакет ещё не расшифрован этим устройством —
-    // видны только внешние заголовки и ESP, как в PDU Information Packet Tracer.
-    let encrypted_transit = rec.encrypted && !decrypted_here;
-    let outer_pair: Option<(Ipv4Addr, Ipv4Addr)> = if rec.encrypted {
-        ipsec_dev.as_ref().map(|(pd, map)| {
-            (
-                pd.l3_ifaces().first().map(|(_, n)| n.addr).unwrap_or(src_ip),
-                map.peer,
-            )
-        })
-    } else {
-        None
-    };
     let esp_seed = u32::from(dst_ip) ^ ((seq as u32) << 8);
     let esp_hex = pseudo_hex(esp_seed, 24);
     let l3_text = if encrypted_transit {
@@ -427,8 +620,15 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
             }
             None => format!("PROTO 50 (ESP), полезная нагрузка зашифрована{drop_suffix}"),
         }
-    } else if rec.encrypted && decrypted_here {
-        format!("{src_ip} -> {dst_ip}, TTL {ttl_in} (после расшифровки ESP){drop_suffix}")
+    } else if encrypting_here {
+        match outer_pair {
+            Some((osrc, odst)) => format!(
+                "Вход: {src_ip} -> {dst_ip} · Выход: шифрование ESP {osrc} -> {odst}{drop_suffix}"
+            ),
+            None => format!("{src_ip} -> {dst_ip} (шифрование ESP на выходе){drop_suffix}"),
+        }
+    } else if decrypting_here {
+        format!("{src_ip} -> {dst_ip}, TTL {ttl_in} (расшифрован из ESP){drop_suffix}")
     } else {
         format!("{src_ip} -> {dst_ip}, TTL {ttl_in}{drop_suffix}")
     };
@@ -437,6 +637,9 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
             "Layer 7 · Application".to_string(),
             if encrypted_transit {
                 "— (зашифровано ESP: полезная нагрузка не видна)".to_string()
+            } else if let Some(sn) = &rec.snmp {
+                let pdu_kind = if return_leg { "GetResponse" } else { sn.pdu_type.as_str() };
+                format!("SNMPv{} {pdu_kind} · {} · {}", sn.version, sn.oid_summary, sn.value_summary)
             } else if is_call {
                 "SIP INVITE / RTP media".to_string()
             } else if rec.text.starts_with("ARP") {
@@ -453,6 +656,9 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
             "Layer 4 · Transport".to_string(),
             if encrypted_transit {
                 format!("ESP · SPI 0x{esp_seed:08X} · SEQ {seq}")
+            } else if let Some(sn) = &rec.snmp {
+                let (sp, dp) = if return_leg { (sn.dst_port, sn.src_port) } else { (sn.src_port, sn.dst_port) };
+                format!("UDP: {sp} -> {dp}")
             } else if is_call {
                 "UDP: 5060 (SIP) / 16384 (RTP)".to_string()
             } else {
@@ -475,7 +681,7 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
         ("DST MAC".into(), dst_mac.clone()),
         ("TTL (входящий)".into(), ttl_in.to_string()),
     ];
-    if encrypted_transit {
+    if in_encrypted {
         if let Some((osrc, odst)) = outer_pair {
             inbound.push(("SRC IP (внешний)".into(), osrc.to_string()));
             inbound.push(("DST IP (внешний)".into(), odst.to_string()));
@@ -484,17 +690,15 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
         inbound.push(("DATA (зашифровано)".into(), esp_hex.clone()));
         inbound.push((
             "Шифрование".into(),
-            "ESP активен: внутренний IP/ICMP на этом устройстве не виден".into(),
+            if decrypting_here {
+                "пакет прибыл зашифрованным (ESP), расшифрован на этом маршрутизаторе".into()
+            } else {
+                "ESP активен: внутренний IP/ICMP на этом устройстве не виден".into()
+            },
         ));
     } else {
         inbound.push(("SRC IP".into(), src_ip.to_string()));
         inbound.push(("DST IP".into(), dst_ip.to_string()));
-        if rec.encrypted && decrypted_here {
-            inbound.push((
-                "ESP (входящий)".into(),
-                "пакет прибыл зашифрованным (ESP), расшифрован на этом устройстве".into(),
-            ));
-        }
     }
     inbound.push((
         "Действие устройства".into(),
@@ -525,35 +729,33 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
         ]
     };
     if !fail_here {
-        if encrypted_transit {
+        if out_encrypted {
             if let Some((osrc, odst)) = outer_pair {
                 outbound.push(("SRC IP (внешний)".into(), osrc.to_string()));
                 outbound.push(("DST IP (внешний)".into(), odst.to_string()));
             }
             outbound.push(("PROTOCOL".into(), "50 (ESP)".into()));
             outbound.push(("DATA (зашифровано)".into(), esp_hex.clone()));
+            outbound.push((
+                "ESP (IPsec)".into(),
+                if encrypting_here {
+                    "пакет зашифрован ESP на этом маршрутизаторе и уходит в туннель".into()
+                } else {
+                    "пакет уходит зашифрованным (ESP)".into()
+                },
+            ));
         } else {
             outbound.push(("SRC IP".into(), src_ip.to_string()));
             outbound.push(("DST IP".into(), dst_ip.to_string()));
-            if rec.encrypted && decrypted_here {
+            if decrypting_here {
                 outbound.push((
                     "После расшифровки ESP".into(),
-                    format!("{src_ip} -> {dst_ip} (открытый пакет)"),
+                    format!("{src_ip} -> {dst_ip} (открытый пакет в LAN)"),
                 ));
             }
         }
     }
-    if rec.encrypted {
-        outbound.push((
-            "ESP (IPsec)".into(),
-            if decrypted_here {
-                "расшифровка ESP на этом устройстве".into()
-            } else {
-                "пакет уходит зашифрованным (ESP)".into()
-            },
-        ));
-    }
-    if rec.tunnel {
+    if rec.tunnel && any_ipsec_here {
         outbound.push(("GRE".into(), "инкапсуляция во внешний IPv4".into()));
     }
     if !rec.nat.is_empty() && dev.map(|d| d.nat.enabled).unwrap_or(false) {
@@ -575,11 +777,12 @@ fn build_packet_info(app: &App, rec: &PduRecord, hop: usize, path: &[DevId]) -> 
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum SimTask {
     Ping(DevId, Ipv4Addr),
     ArpRequest { from: DevId, to: DevId, ip: Ipv4Addr },
     ArpReply { from: DevId, to: DevId, ip: Ipv4Addr },
+    Snmp(SnmpNetEvent),
 }
 
 #[derive(Clone)]
@@ -706,6 +909,7 @@ pub struct App {
     pub file_rx: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     pub file_kind: u8,
     pub window_hwnd: usize,
+    pub sec_ui: security::SecurityCenterUi,
 }
 
 #[derive(Clone, Copy)]
@@ -819,6 +1023,7 @@ impl App {
             file_rx: None,
             file_kind: 0,
             window_hwnd: 0,
+            sec_ui: security::SecurityCenterUi::default(),
         };
         app.ping_src = app.topo.devices.keys().next().copied();
         if let Some(path) = open {
@@ -1030,9 +1235,9 @@ impl App {
                 if packets.is_empty() {
                     self.log_line("Нет PDU с IP-адресами для pcap".to_string());
                 } else {
-                    match crate::pcap::write(&path, &packets) {
+                    match crate::pcap::write_rich(&path, &packets) {
                         Ok(()) => self.log_line(format!(
-                            "Экспортировано {} пакетов: {}",
+                            "Экспортировано {} пакетов (802.1Q/ARP/TCP/UDP/ESP/ICMP): {}",
                             packets.len(),
                             path.display()
                         )),
@@ -1043,20 +1248,57 @@ impl App {
         }
     }
 
-    fn build_pcap_packets(&self) -> Vec<crate::pcap::Packet> {
+    fn build_pcap_packets(&self) -> Vec<crate::pcap::RichPacket> {
         let mut packets = Vec::new();
         for (i, r) in self.pdu_records.iter().enumerate() {
             if let (Some(src), Some(dst)) = (r.src, r.dst) {
                 let id = (i + 1) as u8;
-                packets.push(crate::pcap::Packet {
-                    src_mac: [0x02, 0, 0, 0, id, 1],
-                    dst_mac: [0x02, 0, 0, 0, id, 2],
+                let src_mac = [0x02, 0, 0, 0, id, 1];
+                let dst_mac = [0x02, 0, 0, 0, id, 2];
+                let kind = if r.text.starts_with("ARP") {
+                    crate::pcap::FrameKind::ArpRequest
+                } else if r.encrypted {
+                    crate::pcap::FrameKind::Esp {
+                        spi: 0x4E545300 | (id as u32),
+                        seq: id as u32,
+                    }
+                } else if let Some(sn) = &r.snmp {
+                    crate::pcap::FrameKind::Udp {
+                        src_port: sn.src_port,
+                        dst_port: sn.dst_port,
+                        payload: format!("SNMPv{} {} {}", sn.version, sn.pdu_type, sn.oid_summary).into_bytes(),
+                    }
+                } else if r.tunnel {
+                    crate::pcap::FrameKind::Gre { inner_proto: 0x0800 }
+                } else {
+                    crate::pcap::FrameKind::IcmpEchoRequest {
+                        id: 0x4e54,
+                        seq: id as u16,
+                    }
+                };
+                packets.push(crate::pcap::RichPacket {
+                    src_mac,
+                    dst_mac,
+                    vlan_id: None,
                     src_ip: src,
                     dst_ip: dst,
                     ttl: 64,
-                    icmp_id: 0x4e54,
-                    icmp_seq: id as u16,
+                    kind,
                 });
+                if r.success && !r.text.starts_with("ARP") && !r.encrypted && r.snmp.is_none() && !r.tunnel {
+                    packets.push(crate::pcap::RichPacket {
+                        src_mac: dst_mac,
+                        dst_mac: src_mac,
+                        vlan_id: None,
+                        src_ip: dst,
+                        dst_ip: src,
+                        ttl: 64,
+                        kind: crate::pcap::FrameKind::IcmpEchoReply {
+                            id: 0x4e54,
+                            seq: id as u16,
+                        },
+                    });
+                }
             }
         }
         packets
@@ -1071,8 +1313,8 @@ impl App {
 
     /// Следит за изменениями топологии и складывает предыдущие состояния.
     fn track_history(&mut self) {
-        // Сериализация всей топологии — дорогая операция: не чаще 5 раз в секунду.
-        if self.time - self.last_track < 0.2 {
+        // Не сериализуем во время перетаскивания/анимации и не чаще раза в 0.8 сек.
+        if self.drag.is_some() || self.anim.is_some() || self.time - self.last_track < 0.8 {
             return;
         }
         self.last_track = self.time;
@@ -1083,13 +1325,32 @@ impl App {
         }
         if !self.restoring {
             self.undo_stack.push(self.last_snapshot.clone());
-            if self.undo_stack.len() > 60 {
+            if self.undo_stack.len() > 40 {
                 self.undo_stack.remove(0);
             }
             self.redo_stack.clear();
         }
         self.last_snapshot = now;
         self.restoring = false;
+    }
+
+    /// Синхронно ограничивает кэш `pdu_records` (<= 200) и корректирует индексы `captures` / `pdu_selected`,
+    /// чтобы вытеснение старых пакетов никогда не сбивало ссылки в Event List.
+    fn trim_pdu_records(&mut self) {
+        while self.pdu_records.len() > 200 {
+            self.pdu_records.remove(0);
+            self.captures.retain_mut(|c| {
+                if c.rec_index == 0 {
+                    false
+                } else {
+                    c.rec_index -= 1;
+                    true
+                }
+            });
+            if let Some(sel) = self.pdu_selected {
+                self.pdu_selected = sel.checked_sub(1);
+            }
+        }
     }
 
     fn apply_snapshot(&mut self, text: String) {
@@ -1341,6 +1602,36 @@ impl App {
         self.log_line("Демо-топология: VLAN, OSPF, ACL, GRE, IPsec, SNMP");
     }
 
+    pub fn load_snmp_demo(&mut self) {
+        self.topo = demo_snmp_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(40.0, 10.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.fit_pending = true;
+        self.log_line("Загружено SNMP-демо: MIB Browser (Get/Walk/Set) и SNMP Manager (Traps UDP 162)".to_string());
+    }
+
+    pub fn load_mirror_vpn_bridge_demo(&mut self) {
+        self.topo = demo_mirror_vpn_bridge_topology();
+        self.file = None;
+        self.sessions.clear();
+        self.cli_dev = None;
+        self.select(None);
+        self.zoom = 1.0;
+        self.pan = Vec2::new(40.0, 10.0);
+        self.anim = None;
+        self.dirty = false;
+        self.reset_history();
+        self.fit_pending = true;
+        self.log_line("Загружено демо: ПК—SW—R1(IPsec/VPN/ACL)—Media Bridge—R2(зеркально)—SW—ПК".to_string());
+    }
+
     fn open_path(&mut self, path: PathBuf) {
         match std::fs::read_to_string(&path) {
             Ok(text) => match format::load(&text) {
@@ -1432,18 +1723,32 @@ impl App {
     }
 
     fn run_ping(&mut self, src: DevId, dst: Ipv4Addr) {
+        const MAX_SIM_QUEUE: usize = 64;
         if self.simulation {
             self.bottom_tab = BottomTab::Simulation;
             self.settings.show_bottom = true;
+            if self.sim_queue.len() >= MAX_SIM_QUEUE {
+                self.log_line(format!(
+                    "Очередь симуляции переполнена (макс. {MAX_SIM_QUEUE} пакетов) — дождитесь завершения или нажмите «Сброс»"
+                ));
+                return;
+            }
             let mut tasks: Vec<SimTask> = Vec::new();
             if let Some((tip, tdev)) = self.arp_needed(src, dst) {
-                tasks.push(SimTask::ArpRequest { from: src, to: tdev, ip: tip });
-                tasks.push(SimTask::ArpReply { from: tdev, to: src, ip: tip });
+                let arp_already_queued = self.sim_queue.iter().any(|t| {
+                    matches!(t, SimTask::ArpRequest { from, ip, .. } if *from == src && *ip == tip)
+                });
+                if !arp_already_queued {
+                    tasks.push(SimTask::ArpRequest { from: src, to: tdev, ip: tip });
+                    tasks.push(SimTask::ArpReply { from: tdev, to: src, ip: tip });
+                }
             }
             tasks.push(SimTask::Ping(src, dst));
             let queued_before = self.sim_queue.len();
             for task in tasks {
-                self.sim_queue.push_back(task);
+                if self.sim_queue.len() < MAX_SIM_QUEUE {
+                    self.sim_queue.push_back(task);
+                }
             }
             if queued_before > 0 || self.anim.is_some() {
                 let name = self
@@ -1470,7 +1775,7 @@ impl App {
             .get_mut(&dev)
             .and_then(|s| s.queued_sim_ping.take());
         if let Some((ip, count)) = queued {
-            for _ in 0..count {
+            for _ in 0..count.min(20) {
                 self.run_ping(dev, ip);
             }
         }
@@ -1485,6 +1790,7 @@ impl App {
                 SimTask::Ping(s, d) => self.dispatch_ping(s, d),
                 SimTask::ArpRequest { from, to, ip } => self.dispatch_arp_request(from, to, ip),
                 SimTask::ArpReply { from, to, ip } => self.dispatch_arp_reply(from, to, ip),
+                SimTask::Snmp(ev) => self.dispatch_snmp_event(ev),
             }
         }
     }
@@ -1559,6 +1865,9 @@ impl App {
         if let Some(d) = self.topo.device_mut(dev) {
             if !d.arp.iter().any(|(i, _)| *i == ip) {
                 d.arp.push((ip, mac));
+                if d.arp.len() > 256 {
+                    d.arp.remove(0);
+                }
             }
         }
     }
@@ -1649,10 +1958,9 @@ impl App {
             fail_hop: None,
             fail_reason: String::new(),
             hops,
+            snmp: None,
         });
-        if self.pdu_records.len() > 200 {
-            self.pdu_records.remove(0);
-        }
+        self.trim_pdu_records();
         if self.pdu.len() > 200 {
             self.pdu.remove(0);
         }
@@ -1703,12 +2011,33 @@ impl App {
                     )
                 })
                 .collect(),
+            snmp: None,
         });
-        if self.pdu_records.len() > 200 {
-            self.pdu_records.remove(0);
-        }
+        self.trim_pdu_records();
         self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
         self.log_line(text);
+        let dst_dev_id = engine::device_by_ip(&self.topo, dst)
+            .or_else(|| res.path.last().copied())
+            .unwrap_or(src);
+        let flow_action = if !res.success {
+            "Deny"
+        } else if res.encrypted {
+            "Encrypt"
+        } else if !res.nat.is_empty() {
+            "NAT"
+        } else {
+            "Permit"
+        };
+        crate::security::record_flow(
+            &mut self.topo,
+            src,
+            dst_dev_id,
+            "ICMP",
+            None,
+            flow_action,
+            &res.path,
+            64,
+        );
         self.scenario = Some((src_name.clone(), dst.to_string(), res.success));
         // Успешный ping идёт туда-обратно: Echo Request до получателя,
         // затем Echo Reply с поменянными IP/MAC обратно к отправителю.
@@ -1775,10 +2104,9 @@ impl App {
                 .iter()
                 .filter_map(|id| self.topo.device(*id).map(|d| d.name.clone()))
                 .collect(),
+            snmp: None,
         });
-        if self.pdu_records.len() > 200 {
-            self.pdu_records.remove(0);
-        }
+        self.trim_pdu_records();
         self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
         self.anim = Some(Anim {
             fail_hop: if res.success { None } else { Some(res.path.len().saturating_sub(1)) },
@@ -1863,16 +2191,28 @@ impl App {
             v.push("802.1Q (VLAN)".into());
         }
         v.push("IPv4".into());
-        if rec.encrypted {
+        let (in_enc, out_enc, _) = if let Some(anim) = &self.anim {
+            ipsec_hop_state(&self.topo, &anim.path, hop, rec.encrypted)
+        } else {
+            (false, false, None)
+        };
+        if in_enc || out_enc {
             v.push("ESP (IPsec)".into());
-        }
-        if rec.tunnel {
-            v.push("GRE".into());
+            if rec.tunnel {
+                v.push("GRE".into());
+            }
         }
         if !rec.nat.is_empty() {
             v.push("NAT (PAT)".into());
         }
-        v.push("ICMP".into());
+        if !(in_enc && out_enc) {
+            if rec.snmp.is_some() {
+                v.push("UDP".into());
+                v.push("SNMP".into());
+            } else {
+                v.push("ICMP".into());
+            }
+        }
         v
     }
 
@@ -1899,7 +2239,11 @@ impl App {
             path.len().saturating_sub(1)
         };
         let cap_text = if has_repeat && hop > dst_idx {
-            format!("{} · Echo Reply", rec.text)
+            if rec.snmp.is_some() {
+                format!("{} · GetResponse", rec.text)
+            } else {
+                format!("{} · Echo Reply", rec.text)
+            }
         } else {
             rec.text.clone()
         };
@@ -1954,7 +2298,7 @@ impl App {
             if ui.button("Capture / Forward").clicked() {
                 self.sim_paused = true;
                 if let Some(anim) = &mut self.anim {
-                    anim.t = (anim.t.floor() + 1.0).min((anim.path.len() - 1) as f32);
+                    anim.t = (anim.t.floor() + 1.0).min(anim.path.len().saturating_sub(1) as f32);
                 }
             }
             ui.add(
@@ -2150,7 +2494,147 @@ impl App {
         }
     }
 
+    fn enqueue_sim_task(&mut self, task: SimTask) {
+        const MAX_SIM_QUEUE: usize = 64;
+        if self.sim_queue.len() >= MAX_SIM_QUEUE {
+            return;
+        }
+        if let SimTask::ArpRequest { from, ip, .. } = &task {
+            let dup = self.sim_queue.iter().any(|t| {
+                matches!(t, SimTask::ArpRequest { from: f, ip: i, .. } if f == from && i == ip)
+            });
+            if dup {
+                return;
+            }
+        }
+        self.sim_queue.push_back(task);
+    }
+
+    fn drain_snmp_events(&mut self) {
+        if self.topo.snmp_events.is_empty() {
+            return;
+        }
+        let events: Vec<SnmpNetEvent> = self.topo.snmp_events.drain(..).collect();
+        for ev in events {
+            if self.simulation {
+                if let Some((tip, tdev)) = self.arp_needed(ev.src_dev, ev.dst_ip) {
+                    self.enqueue_sim_task(SimTask::ArpRequest {
+                        from: ev.src_dev,
+                        to: tdev,
+                        ip: tip,
+                    });
+                    self.enqueue_sim_task(SimTask::ArpReply {
+                        from: tdev,
+                        to: ev.src_dev,
+                        ip: tip,
+                    });
+                }
+                self.enqueue_sim_task(SimTask::Snmp(ev));
+            } else {
+                self.dispatch_snmp_event(ev);
+            }
+        }
+    }
+
+    fn dispatch_snmp_event(&mut self, ev: SnmpNetEvent) {
+        let res = engine::simulate_transport(
+            &self.topo,
+            ev.src_dev,
+            ev.dst_ip,
+            None,
+            "udp",
+            Some(ev.dst_port),
+        );
+        let src_name = self
+            .topo
+            .device(ev.src_dev)
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        let text = if ev.success {
+            format!(
+                "SNMP {} {src_name} -> {}:{}: {} ({})",
+                ev.pdu_type, ev.dst_ip, ev.dst_port, ev.oid_summary, ev.value_summary
+            )
+        } else {
+            format!(
+                "SNMP {} {src_name} -> {}:{}: ОШИБКА — {}",
+                ev.pdu_type, ev.dst_ip, ev.dst_port, ev.fail_reason
+            )
+        };
+        self.log_line(text.clone());
+        self.pdu.push(text.clone());
+        if self.pdu.len() > 200 {
+            self.pdu.remove(0);
+        }
+        let mut anim_path = engine::display_path(&self.topo, &res, ev.dst_ip);
+        let dst_dev_id = engine::device_by_ip(&self.topo, ev.dst_ip)
+            .or_else(|| res.path.last().copied())
+            .unwrap_or(ev.src_dev);
+        crate::security::record_flow(
+            &mut self.topo,
+            ev.src_dev,
+            dst_dev_id,
+            "SNMP",
+            Some(ev.dst_port),
+            if !ev.success {
+                "Deny"
+            } else if ev.encrypted {
+                "Encrypt"
+            } else if !ev.nat.is_empty() {
+                "NAT"
+            } else {
+                "Permit"
+            },
+            &res.path,
+            96,
+        );
+        if ev.success && ev.round_trip && anim_path.len() >= 2 {
+            let back: Vec<DevId> = anim_path.iter().rev().skip(1).copied().collect();
+            anim_path.extend(back);
+        }
+        let anim_fail_hop = if ev.success {
+            None
+        } else if anim_path.len() > 1 {
+            Some(anim_path.len() - 1)
+        } else {
+            Some(0)
+        };
+        let hops: Vec<String> = anim_path
+            .iter()
+            .filter_map(|id| self.topo.device(*id).map(|d| d.name.clone()))
+            .collect();
+        self.pdu_records.push(PduRecord {
+            text,
+            src: ev.src_ip.or(res.source),
+            dst: Some(ev.dst_ip),
+            success: ev.success,
+            rtt_ms: ev.rtt_ms,
+            encrypted: ev.encrypted,
+            tunnel: ev.tunnel,
+            nat: ev.nat.clone(),
+            fail_hop: anim_fail_hop,
+            fail_reason: ev.fail_reason.clone(),
+            hops,
+            snmp: Some(ev.clone()),
+        });
+        self.trim_pdu_records();
+        self.pdu_selected = Some(self.pdu_records.len().saturating_sub(1));
+        self.scenario = Some((src_name, format!("{}:{}", ev.dst_ip, ev.dst_port), ev.success));
+        self.anim = Some(Anim {
+            fail_hop: anim_fail_hop,
+            emitted: vec![false; anim_path.len()],
+            path: anim_path,
+            t: 0.0,
+            success: ev.success,
+            label: format!("SNMP {} -> {}", ev.pdu_type, ev.dst_ip),
+        });
+        if ev.success {
+            self.learn_arp_after_ping(ev.src_dev, ev.dst_ip);
+        }
+    }
+
     fn tick(&mut self, ctx: &egui::Context) {
+        self.drain_snmp_events();
         // В режиме симуляции беспроводная сеть работает как проводная:
         // ассоциация не зависит от расстояния/сигнала.
         self.topo.sim_wireless_unlimited = self.simulation;
@@ -2318,6 +2802,14 @@ impl App {
                         }
                         if ui.button("VPN-демо: ACL + IPsec + GRE").clicked() {
                             self.load_vpn_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("SNMP-демо: MIB Browser и SNMP Manager (Traps)").clicked() {
+                            self.load_snmp_demo();
+                            ui.close_menu();
+                        }
+                        if ui.button("Зеркальный VPN + Media Bridge (IPsec/VPN/ACL)").clicked() {
+                            self.load_mirror_vpn_bridge_demo();
                             ui.close_menu();
                         }
                         ui.separator();
@@ -2507,6 +2999,13 @@ impl App {
                 self.dialog = Dialog::Ping;
             }
             if ui
+                .button("🛡 ИБ / Атаки")
+                .on_hover_text("Центр безопасности: мониторинг ИБ, аналитика трафика (NetFlow), имитация атак и SIEM")
+                .clicked()
+            {
+                self.sec_ui.open = !self.sec_ui.open;
+            }
+            if ui
                 .button("Вид")
                 .on_hover_text("Тема, акцент, масштаб, сетка, подписи")
                 .clicked()
@@ -2569,6 +3068,7 @@ impl App {
                             Category::EndDevices => "ПК",
                             Category::Telephony => "Тел.",
                             Category::Iot => "IoT",
+                            Category::Security => "СЗИ",
                         };
                         ui.selectable_value(&mut self.palette_cat, cat, short);
                     }
@@ -4488,7 +4988,7 @@ impl App {
                     "• статическая маршрутизация, OSPF и RIPv2;",
                     "• ACL standard/extended с фильтрацией ping;",
                     "• GRE/IPIP-туннели, IPsec (IKE/SA);",
-                    "• SNMP-агент, LLDP-соседи, STP, MAC-таблица;",
+                    "• SNMP-агент, MIB Browser (Get/Walk/Set), SNMP Manager (Traps), LLDP, STP;",
                     "• IP-телефония: SIP/SCCP, номера, АТС, звонки, RTP;",
                     "• IoT-устройства, шлюз и серверные сервисы;",
                     "• подписи интерфейсов подключения прямо на устройствах;",
@@ -4623,6 +5123,7 @@ impl eframe::App for App {
             });
         self.dialogs(ctx);
         device::show(self, ctx);
+        security::draw_security_center(self, ctx);
         self.packet_info_window(ctx);
         self.flush_queued_cli_ping();
         terminal::cli_window(self, ctx);
@@ -4760,11 +5261,12 @@ pub fn demo_topology() -> Topology {
         d.ospf
             .networks
             .push((Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 30), 0));
-        d.snmp.enabled = true;
-        d.snmp.community = "public".to_string();
-        d.snmp.access = "ro".to_string();
+        d.snmp.set_community("public", "ro");
+        d.snmp.set_community("private", "rw");
         d.snmp.location = "Office".to_string();
         d.snmp.contact = "admin@nts.local".to_string();
+        d.snmp.traps = true;
+        d.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 10), Some("2c"), Some("public"));
         d.tunnels.push(Tunnel {
             id: 1,
             mode: TunnelMode::Gre,
@@ -5185,6 +5687,13 @@ pub fn demo_vpn_topology() -> Topology {
         ));
         let mut acl = Acl::new("BLOCK_HOST", AclKind::Extended);
         acl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "icmp-reply".to_string(),
+            src: None,
+            dst: None,
+            dst_port: None,
+        });
+        acl.rules.push(AclRule {
             action: AclAction::Deny,
             proto: "icmp".to_string(),
             src: Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 10), 32)),
@@ -5324,6 +5833,13 @@ pub fn demo_pc_chain_topology() -> Topology {
         });
         d.acls.push(iacl);
         let mut acl = Acl::new("BLOCK_HOST", AclKind::Extended);
+        acl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "icmp-reply".to_string(),
+            src: None,
+            dst: None,
+            dst_port: None,
+        });
         acl.rules.push(AclRule {
             action: AclAction::Deny,
             proto: "icmp".to_string(),
@@ -5959,4 +6475,507 @@ mod nat_bridge_tests {
         assert_eq!(wr.nat.inside, "vlan1");
         assert_eq!(wr.nat.outside, "gi1/0/1");
     }
+
+    #[test]
+    fn snmp_demo_mib_browser_traps_and_sim_packet_info() {
+        let mut t = demo_snmp_topology();
+        let admin_pc = by_name(&t, "Admin PC");
+        let nms_srv = by_name(&t, "NMS Server");
+        let core_r1 = by_name(&t, "Core Router");
+        let branch_r2 = by_name(&t, "Branch Router");
+
+        // 1. MIB Browser Get по DNS-имени ("branch-r2" -> 192.168.20.1 через OSPF).
+        let get_req = crate::snmp::SnmpRequest {
+            target: "branch-r2".to_string(),
+            port: 161,
+            community: "public".to_string(),
+            version: "2c".to_string(),
+            oid: ".1.3.6.1.2.1.1.5.0".to_string(),
+            op: crate::snmp::SnmpOp::Get,
+        };
+        let res = crate::snmp::execute_request(&mut t, admin_pc, &get_req).expect("SNMP Get DNS");
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0].value, "Branch Router");
+
+        // 2. Попытка SNMP Set с read-only community "public" должна вернуть ошибку и прислать authenticationFailure Trap!
+        let bad_set = crate::snmp::SnmpRequest {
+            target: "192.168.20.1".to_string(),
+            port: 161,
+            community: "public".to_string(),
+            version: "2c".to_string(),
+            oid: ".1.3.6.1.2.1.1.6.0".to_string(),
+            op: crate::snmp::SnmpOp::Set {
+                value_type: "OctetString".to_string(),
+                value: "Hacked".to_string(),
+            },
+        };
+        let err = crate::snmp::execute_request(&mut t, admin_pc, &bad_set).unwrap_err();
+        assert!(err.contains("noAccess") || err.contains("ro"), "{err}");
+        assert!(
+            t.device(nms_srv)
+                .unwrap()
+                .snmp_manager
+                .traps
+                .iter()
+                .any(|tr| tr.kind == SnmpTrapKind::AuthFailure && tr.agent_id == branch_r2),
+            "NMS Server должен получить authenticationFailure Trap от Branch Router"
+        );
+
+        // 3. SNMP Set с rw-community "private" на ifAdminStatus.2 = 2 (down) отключает порт и шлёт linkDown Trap!
+        let shut_set = crate::snmp::SnmpRequest {
+            target: "192.168.20.1".to_string(),
+            port: 161,
+            community: "private".to_string(),
+            version: "2c".to_string(),
+            oid: ".1.3.6.1.2.1.2.2.1.7.2".to_string(),
+            op: crate::snmp::SnmpOp::Set {
+                value_type: "Integer".to_string(),
+                value: "2".to_string(),
+            },
+        };
+        crate::snmp::execute_request(&mut t, admin_pc, &shut_set).expect("SNMP Set ifAdminStatus down");
+        assert!(!t.device(branch_r2).unwrap().ports[1].enabled);
+        let nms_traps = &t.device(nms_srv).unwrap().snmp_manager.traps;
+        assert!(
+            nms_traps.iter().any(|tr| tr.kind == SnmpTrapKind::LinkDown && tr.trap_oid == ".1.3.6.1.6.3.1.1.5.3"),
+            "NMS Server должен получить linkDown Trap"
+        );
+        assert!(
+            t.device(admin_pc)
+                .unwrap()
+                .snmp_manager
+                .traps
+                .iter()
+                .any(|tr| tr.kind == SnmpTrapKind::LinkDown),
+            "Admin PC также должен получить linkDown Trap"
+        );
+
+        // 4. Выключенный интерфейс 192.168.20.1 больше не отвечает; включаем порт обратно через активный WAN 10.0.0.2!
+        let down_check = crate::snmp::execute_request(&mut t, admin_pc, &shut_set);
+        assert!(down_check.is_err(), "выключенный интерфейс 192.168.20.1 не должен отвечать");
+        let up_set = crate::snmp::SnmpRequest {
+            target: "10.0.0.2".to_string(),
+            port: 161,
+            community: "private".to_string(),
+            version: "2c".to_string(),
+            oid: ".1.3.6.1.2.1.2.2.1.7.2".to_string(),
+            op: crate::snmp::SnmpOp::Set {
+                value_type: "Integer".to_string(),
+                value: "1".to_string(),
+            },
+        };
+        crate::snmp::execute_request(&mut t, admin_pc, &up_set).expect("SNMP Set ifAdminStatus up");
+        assert!(
+            t.device(nms_srv)
+                .unwrap()
+                .snmp_manager
+                .traps
+                .iter()
+                .any(|tr| tr.kind == SnmpTrapKind::LinkUp && tr.trap_oid == ".1.3.6.1.6.3.1.1.5.4")
+        );
+
+        // 5. Проверка SNMP поверх GRE + IPsec VPN: пакеты помечаются encrypted=true, tunnel=true.
+        let mut vpn = demo_vpn_topology();
+        let vpn_pc1 = by_name(&vpn, "PC 1");
+        let vpn_r2 = by_name(&vpn, "Router 2");
+        if let Some(r2) = vpn.device_mut(vpn_r2) {
+            r2.snmp.set_community("public", "ro");
+            r2.snmp.traps = true;
+            r2.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 10), Some("2c"), Some("public"));
+        }
+        let vpn_get = crate::snmp::SnmpRequest {
+            target: "192.168.20.1".to_string(),
+            port: 161,
+            community: "public".to_string(),
+            version: "2c".to_string(),
+            oid: ".1.3.6.1.2.1.1.5.0".to_string(),
+            op: crate::snmp::SnmpOp::Get,
+        };
+        crate::snmp::execute_request(&mut vpn, vpn_pc1, &vpn_get).expect("SNMP over GRE+IPsec");
+        let last_ev = vpn.snmp_events.last().expect("snmp net event");
+        assert!(last_ev.tunnel, "SNMP должен идти через GRE-туннель");
+        assert!(last_ev.encrypted, "SNMP должен шифроваться ESP (IPsec)");
+        let _ = core_r1;
+    }
+
+    #[test]
+    fn wireless_routers_ping_no_crash_and_bridge_works() {
+        // 1. Два беспроводных роутера БЕЗ IP: раньше возвращался пустой path -> паника в canvas.rs!
+        let mut t_no_ip = Topology::empty();
+        let wr1 = t_no_ip.add_device(DevKind::WifiRouter, (200.0, 220.0));
+        let wr2 = t_no_ip.add_device(DevKind::WifiRouter, (420.0, 220.0));
+        let fail_res = engine::simulate_ping(&t_no_ip, wr1, Ipv4Addr::new(192, 168, 1, 2), None);
+        assert!(!fail_res.success);
+        assert!(!fail_res.path.is_empty(), "path при ошибке не должен быть пустым (защита от паники)");
+        let disp_fail = engine::display_path(&t_no_ip, &fail_res, Ipv4Addr::new(192, 168, 1, 2));
+        assert_eq!(disp_fail, vec![wr1]);
+
+        // 2. Два беспроводных роутера в режиме AP + client-bridge с IP на vlan1 -> пинг в обе стороны работает!
+        if let Some(d) = t_no_ip.device_mut(wr1) {
+            d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 55, 1), 24));
+            d.wireless.enabled = true;
+            d.wireless.mode = "ap".to_string();
+            d.wireless.ssid = "PtP-Link".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "pass1234".to_string();
+        }
+        if let Some(d) = t_no_ip.device_mut(wr2) {
+            d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 55, 2), 24));
+            d.wireless.enabled = true;
+            d.wireless.mode = "client-bridge".to_string();
+            d.wireless.ssid = "PtP-Link".to_string();
+            d.wireless.security = "wpa2".to_string();
+            d.wireless.password = "pass1234".to_string();
+        }
+        let ok1 = engine::simulate_ping(&t_no_ip, wr1, Ipv4Addr::new(192, 168, 55, 2), None);
+        assert!(ok1.success, "WR1 -> WR2: {}", ok1.message);
+        let ok2 = engine::simulate_ping(&t_no_ip, wr2, Ipv4Addr::new(192, 168, 55, 1), None);
+        assert!(ok2.success, "WR2 -> WR1: {}", ok2.message);
+
+        // 3. Проверка лимита ping в скриптах (prog::run) — защита от перегрузки.
+        let spam_script = "ping 192.168.55.2\n".repeat(35);
+        let out = crate::prog::run(&t_no_ip, wr1, &spam_script);
+        assert!(
+            out.iter().any(|l| l.contains("лимит ping")),
+            "скрипт должен останавливаться по лимиту ping: {out:?}"
+        );
+    }
+
+    #[test]
+    fn mirror_vpn_media_bridge_demo_bidirectional_ipsec_gre_acl() {
+        let t = demo_mirror_vpn_bridge_topology();
+        let pc1 = by_name(&t, "PC Left");
+        let pc2 = by_name(&t, "PC Right");
+
+        // Прямой путь PC Left -> PC Right через GRE + IPsec + Media Bridge.
+        let fwd = engine::simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 20, 10), None);
+        assert!(fwd.success, "PC Left -> PC Right: {}", fwd.message);
+        assert!(fwd.tunnel, "прямой трафик должен идти через GRE VPN");
+        assert!(fwd.encrypted, "прямой трафик должен шифроваться IPsec ESP");
+        let disp_fwd = engine::display_path(&t, &fwd, Ipv4Addr::new(192, 168, 20, 10));
+        for name in [
+            "PC Left",
+            "Switch Left",
+            "Router 1 (VPN+Wi-Fi)",
+            "Media Bridge",
+            "Router 2 (Mirror VPN)",
+            "Switch Right",
+            "PC Right",
+        ] {
+            let id = by_name(&t, name);
+            assert!(disp_fwd.contains(&id), "display_path должен содержать {name}: {disp_fwd:?}");
+        }
+
+        // Зеркальный обратный путь PC Right -> PC Left также через GRE + IPsec + Media Bridge.
+        let back = engine::simulate_ping(&t, pc2, Ipv4Addr::new(192, 168, 10, 10), None);
+        assert!(back.success, "PC Right -> PC Left: {}", back.message);
+        assert!(back.tunnel, "обратный трафик должен идти через GRE VPN");
+        assert!(back.encrypted, "обратный трафик должен шифроваться IPsec ESP");
+
+        // Зеркальный ACL PROTECT_LAN блокирует Telnet (TCP 23) с обеих сторон!
+        let telnet_fwd = engine::simulate_transport(
+            &t,
+            pc1,
+            Ipv4Addr::new(192, 168, 20, 10),
+            None,
+            "tcp",
+            Some(23),
+        );
+        assert!(!telnet_fwd.success, "ACL PROTECT_LAN на R1 должен блокировать Telnet (TCP 23)");
+        assert!(telnet_fwd.message.contains("PROTECT_LAN"), "{}", telnet_fwd.message);
+
+        let telnet_back = engine::simulate_transport(
+            &t,
+            pc2,
+            Ipv4Addr::new(192, 168, 10, 10),
+            None,
+            "tcp",
+            Some(23),
+        );
+        assert!(!telnet_back.success, "ACL PROTECT_LAN на R2 должен блокировать Telnet (TCP 23)");
+        assert!(telnet_back.message.contains("PROTECT_LAN"), "{}", telnet_back.message);
+
+        // Проверка пошагового шифрования/расшифровки на полном round-trip пути (13 хопов):
+        // PC1(0) -> SW1(1) -> R1(2, enc) -> Bridge(3, transit) -> R2(4, dec) -> SW2(5) -> PC2(6)
+        // -> SW2(7) -> R2(8, enc) -> Bridge(9, transit) -> R1(10, dec) -> SW1(11) -> PC1(12)
+        let mut rt_path = disp_fwd.clone();
+        rt_path.extend(disp_fwd.iter().rev().skip(1).copied());
+        assert_eq!(rt_path.len(), 13, "полный round-trip путь должен содержать 13 хопов");
+        let expected: [(bool, bool); 13] = [
+            (false, false), // 0: PC Left (открытый)
+            (false, false), // 1: Switch Left (открытый)
+            (false, true),  // 2: Router 1 (вход открытый -> выход ESP)
+            (true, true),   // 3: Media Bridge (транзит ESP)
+            (true, false),  // 4: Router 2 (вход ESP -> выход открытый)
+            (false, false), // 5: Switch Right (открытый)
+            (false, false), // 6: PC Right (открытый)
+            (false, false), // 7: Switch Right обратно (открытый)
+            (false, true),  // 8: Router 2 обратно (вход открытый -> выход ESP)
+            (true, true),   // 9: Media Bridge обратно (транзит ESP)
+            (true, false),  // 10: Router 1 обратно (вход ESP -> выход открытый)
+            (false, false), // 11: Switch Left обратно (открытый)
+            (false, false), // 12: PC Left обратно (открытый)
+        ];
+        for (hop, &(exp_in, exp_out)) in expected.iter().enumerate() {
+            let (got_in, got_out, enc_info) = ipsec_hop_state(&t, &rt_path, hop, true);
+            assert_eq!(
+                (got_in, got_out),
+                (exp_in, exp_out),
+                "хоп {hop}: ожидалось (in={exp_in}, out={exp_out}), получено (in={got_in}, out={got_out})"
+            );
+            if hop == 2 || hop == 3 || hop == 4 {
+                assert_eq!(enc_info.as_ref().unwrap().1.peer, Ipv4Addr::new(10, 88, 0, 2));
+            }
+            if hop == 8 || hop == 9 || hop == 10 {
+                assert_eq!(enc_info.as_ref().unwrap().1.peer, Ipv4Addr::new(10, 88, 0, 1));
+            }
+        }
+    }
+}
+
+/// Демо-топология: ПК — Коммутатор — Маршрутизатор (IPsec, VPN/GRE, ACL, Wi-Fi AP)
+/// — Media Bridge — Зеркальный маршрутизатор (IPsec, VPN/GRE, ACL) — Коммутатор — ПК.
+pub fn demo_mirror_vpn_bridge_topology() -> Topology {
+    let mut t = Topology::empty();
+    t.title = "Зеркальный VPN + Media Bridge (IPsec, GRE, ACL)".to_string();
+
+    let pc1 = t.add_device(DevKind::Pc, (70.0, 290.0));
+    let sw1 = t.add_device(DevKind::Mes2408, (220.0, 290.0));
+    let r1 = t.add_device(DevKind::WifiRouter, (390.0, 290.0));
+    let br = t.add_device(DevKind::Wep3ax, (575.0, 290.0));
+    let r2 = t.add_device(DevKind::Esr100, (755.0, 290.0));
+    let sw2 = t.add_device(DevKind::Mes2408, (920.0, 290.0));
+    let pc2 = t.add_device(DevKind::Pc, (1070.0, 290.0));
+
+    // Левая сторона: PC Left -> Switch Left -> Router 1 (gi1/0/1 routed LAN 192.168.10.1/24)
+    let _ = t.connect(Endpoint { dev: pc1, port: 0 }, Endpoint { dev: sw1, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: sw1, port: 1 }, Endpoint { dev: r1, port: 0 }, CableType::Straight);
+    // Беспроводной мост: Router 1 (wlan0 AP, vlan1 10.88.0.1/24) <~Wi-Fi~> Media Bridge (client-bridge)
+    // Правая сторона: Media Bridge -> Router 2 (gi1/0/1 transit 10.88.0.2/24), Router 2 (gi1/0/2 LAN 192.168.20.1/24) -> Switch Right -> PC Right
+    let _ = t.connect(Endpoint { dev: br, port: 0 }, Endpoint { dev: r2, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: r2, port: 1 }, Endpoint { dev: sw2, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: sw2, port: 1 }, Endpoint { dev: pc2, port: 0 }, CableType::Straight);
+
+    let make_protect_acl = || {
+        let mut acl = Acl::new("PROTECT_LAN", AclKind::Extended);
+        acl.rules.push(AclRule {
+            action: AclAction::Deny,
+            proto: "tcp".to_string(),
+            src: None,
+            dst: None,
+            dst_port: Some(23),
+        });
+        acl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "ip".to_string(),
+            src: None,
+            dst: None,
+            dst_port: None,
+        });
+        acl
+    };
+
+    if let Some(d) = t.device_mut(pc1) {
+        d.name = "PC Left".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+    }
+    if let Some(d) = t.device_mut(sw1) {
+        d.name = "Switch Left".to_string();
+    }
+    if let Some(d) = t.device_mut(r1) {
+        d.name = "Router 1 (VPN+Wi-Fi)".to_string();
+        d.ports[0].desc = "LAN -> Switch Left".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 1), 24));
+        d.ports[0].acl_in = Some("PROTECT_LAN".to_string());
+        d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 88, 0, 1), 24));
+        d.wireless.enabled = true;
+        d.wireless.mode = "ap".to_string();
+        d.wireless.ssid = "VPN-Bridge".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "bridge-vpn-2026".to_string();
+        if let Some(wi) = d.ports.iter().position(|p| p.media == PortMedia::Wireless) {
+            d.ports[wi].crypto_map = Some("CM".to_string());
+        }
+        d.tunnels.push(Tunnel {
+            id: 1,
+            mode: TunnelMode::Gre,
+            source: Some(Ipv4Addr::new(10, 88, 0, 1)),
+            dest: Some(Ipv4Addr::new(10, 88, 0, 2)),
+            ip: Some(Ipv4Net::new(Ipv4Addr::new(172, 16, 10, 1), 30)),
+            enabled: true,
+            keepalive: true,
+        });
+        d.ipsec.isakmp_policy = Some("10".to_string());
+        d.ipsec.transform_sets.push("TS-AES256".to_string());
+        d.ipsec.maps.push(CryptoMap {
+            name: "CM".to_string(),
+            seq: 10,
+            peer: Ipv4Addr::new(10, 88, 0, 2),
+            transform: "TS-AES256".to_string(),
+            acl: None,
+            psk: "nts-mirror-psk".to_string(),
+            enabled: true,
+        });
+        d.acls.push(make_protect_acl());
+        d.routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 0), 24),
+            None,
+            Some("tunnel1".to_string()),
+        ));
+    }
+    if let Some(d) = t.device_mut(br) {
+        d.name = "Media Bridge".to_string();
+        d.ports[0].desc = "Ethernet -> Router 2".to_string();
+        d.wireless.enabled = true;
+        d.wireless.mode = "client-bridge".to_string();
+        d.wireless.ssid = "VPN-Bridge".to_string();
+        d.wireless.security = "wpa2".to_string();
+        d.wireless.password = "bridge-vpn-2026".to_string();
+    }
+    if let Some(d) = t.device_mut(r2) {
+        d.name = "Router 2 (Mirror VPN)".to_string();
+        d.ports[0].desc = "Transit -> Media Bridge".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 88, 0, 2), 24));
+        d.ports[0].crypto_map = Some("CM".to_string());
+        d.ports[1].desc = "LAN -> Switch Right".to_string();
+        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 1), 24));
+        d.ports[1].acl_in = Some("PROTECT_LAN".to_string());
+        d.tunnels.push(Tunnel {
+            id: 1,
+            mode: TunnelMode::Gre,
+            source: Some(Ipv4Addr::new(10, 88, 0, 2)),
+            dest: Some(Ipv4Addr::new(10, 88, 0, 1)),
+            ip: Some(Ipv4Net::new(Ipv4Addr::new(172, 16, 10, 2), 30)),
+            enabled: true,
+            keepalive: true,
+        });
+        d.ipsec.isakmp_policy = Some("10".to_string());
+        d.ipsec.transform_sets.push("TS-AES256".to_string());
+        d.ipsec.maps.push(CryptoMap {
+            name: "CM".to_string(),
+            seq: 10,
+            peer: Ipv4Addr::new(10, 88, 0, 1),
+            transform: "TS-AES256".to_string(),
+            acl: None,
+            psk: "nts-mirror-psk".to_string(),
+            enabled: true,
+        });
+        d.acls.push(make_protect_acl());
+        d.routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24),
+            None,
+            Some("tunnel1".to_string()),
+        ));
+    }
+    if let Some(d) = t.device_mut(sw2) {
+        d.name = "Switch Right".to_string();
+    }
+    if let Some(d) = t.device_mut(pc2) {
+        d.name = "PC Right".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 20, 1));
+    }
+    t
+}
+
+pub fn demo_snmp_topology() -> Topology {
+    let mut t = Topology::empty();
+    t.title = "SNMP-демо: MIB Browser и SNMP Manager (Traps)".to_string();
+
+    let nms = t.add_device(DevKind::Server, (130.0, 170.0));
+    let admin = t.add_device(DevKind::Pc, (130.0, 390.0));
+    let sw = t.add_device(DevKind::Mes2408, (350.0, 280.0));
+    let r1 = t.add_device(DevKind::Esr100, (590.0, 280.0));
+    let r2 = t.add_device(DevKind::Esr100, (840.0, 280.0));
+    let bpc = t.add_device(DevKind::Pc, (1070.0, 280.0));
+
+    let _ = t.connect(Endpoint { dev: nms, port: 0 }, Endpoint { dev: sw, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: admin, port: 0 }, Endpoint { dev: sw, port: 1 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: sw, port: 2 }, Endpoint { dev: r1, port: 0 }, CableType::Straight);
+    let _ = t.connect(Endpoint { dev: r1, port: 1 }, Endpoint { dev: r2, port: 0 }, CableType::Crossover);
+    let _ = t.connect(Endpoint { dev: r2, port: 1 }, Endpoint { dev: bpc, port: 0 }, CableType::Straight);
+
+    if let Some(d) = t.device_mut(nms) {
+        d.name = "NMS Server".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 100), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 100));
+        d.snmp_manager.enabled = true;
+        d.server.dns.enabled = true;
+        d.server.dns.records = vec![
+            ("nms.nts.local".to_string(), Ipv4Addr::new(192, 168, 10, 100)),
+            ("core-r1".to_string(), Ipv4Addr::new(192, 168, 10, 1)),
+            ("sw-access".to_string(), Ipv4Addr::new(192, 168, 10, 2)),
+            ("branch-r2".to_string(), Ipv4Addr::new(192, 168, 20, 1)),
+        ];
+    }
+    if let Some(d) = t.device_mut(admin) {
+        d.name = "Admin PC".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 100));
+        d.snmp_manager.enabled = true;
+    }
+    if let Some(d) = t.device_mut(sw) {
+        d.name = "Access Switch".to_string();
+        d.ensure_vlan(1).ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 2), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 10, 1));
+        d.snmp.set_community("public", "ro");
+        d.snmp.set_community("private", "rw");
+        d.snmp.location = "Floor 1 Wiring Closet".to_string();
+        d.snmp.contact = "netops@nts.local".to_string();
+        d.snmp.traps = true;
+        d.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 100), Some("2c"), Some("public"));
+        d.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 10), Some("2c"), Some("public"));
+    }
+    if let Some(d) = t.device_mut(r1) {
+        d.name = "Core Router".to_string();
+        d.ports[0].desc = "LAN Mgmt & Users".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 1), 24));
+        d.ports[0].ospf_area = Some(0);
+        d.ports[1].desc = "WAN to Branch".to_string();
+        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 1), 30));
+        d.ports[1].ospf_area = Some(0);
+        d.ospf.enabled = true;
+        d.ospf.process = 1;
+        d.ospf.router_id = Some(Ipv4Addr::new(1, 1, 1, 1));
+        d.ospf.networks.push((Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 0), 24), 0));
+        d.ospf.networks.push((Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 30), 0));
+        d.snmp.set_community("public", "ro");
+        d.snmp.set_community("private", "rw");
+        d.snmp.location = "DC Rack A1".to_string();
+        d.snmp.contact = "noc@nts.local".to_string();
+        d.snmp.traps = true;
+        d.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 100), Some("2c"), Some("public"));
+        d.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 10), Some("2c"), Some("public"));
+    }
+    if let Some(d) = t.device_mut(r2) {
+        d.name = "Branch Router".to_string();
+        d.ports[0].desc = "WAN to Core".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 2), 30));
+        d.ports[0].ospf_area = Some(0);
+        d.ports[1].desc = "Branch LAN".to_string();
+        d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 1), 24));
+        d.ports[1].ospf_area = Some(0);
+        d.ospf.enabled = true;
+        d.ospf.process = 1;
+        d.ospf.router_id = Some(Ipv4Addr::new(2, 2, 2, 2));
+        d.ospf.networks.push((Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 30), 0));
+        d.ospf.networks.push((Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 0), 24), 0));
+        d.snmp.set_community("public", "ro");
+        d.snmp.set_community("private", "rw");
+        d.snmp.location = "Branch Office".to_string();
+        d.snmp.contact = "branch-admin@nts.local".to_string();
+        d.snmp.traps = true;
+        d.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 100), Some("2c"), Some("public"));
+        d.snmp.add_trap_host(Ipv4Addr::new(192, 168, 10, 10), Some("2c"), Some("public"));
+    }
+    if let Some(d) = t.device_mut(bpc) {
+        d.name = "Branch PC".to_string();
+        d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 10), 24));
+        d.gateway = Some(Ipv4Addr::new(192, 168, 20, 1));
+        d.dns = Some(Ipv4Addr::new(192, 168, 10, 100));
+    }
+    t
 }

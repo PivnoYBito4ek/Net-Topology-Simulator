@@ -1,0 +1,120 @@
+NTS|1
+T|Зеркальный VPN + Media Bridge (IPsec, GRE, ACL)|8|6
+D|1|pc|PC Left|70.0|290.0|192.168.10.1|-
+P|1|0|eth0|02:00:00:00:01:00|copper|1||routed|192.168.10.10/24|-|-|-|-|24
+I|1|-|-
+SNMP|1|0|public|ro|NTS lab||0|-|2c
+OSPF|1|0|1|-|-
+RIP|1|0|2|0|-
+STP|1|1|32768|rstp
+VOIP|1|sip||-|g711|0
+D|2|mes2408|Switch Left|220.0|290.0|-|-
+P|2|0|gi1/0/1|02:00:00:00:02:00|copper|1||access:1|-|-|-|-|-|255
+P|2|1|gi1/0/2|02:00:00:00:02:01|copper|1||access:1|-|-|-|-|-|255
+P|2|2|gi1/0/3|02:00:00:00:02:02|copper|1||access:1|-|-|-|-|-|255
+P|2|3|gi1/0/4|02:00:00:00:02:03|copper|1||access:1|-|-|-|-|-|255
+P|2|4|gi1/0/5|02:00:00:00:02:04|copper|1||access:1|-|-|-|-|-|255
+P|2|5|gi1/0/6|02:00:00:00:02:05|copper|1||access:1|-|-|-|-|-|255
+P|2|6|gi1/0/7|02:00:00:00:02:06|copper|1||access:1|-|-|-|-|-|255
+P|2|7|gi1/0/8|02:00:00:00:02:07|copper|1||access:1|-|-|-|-|-|255
+P|2|8|gi1/0/9|02:00:00:00:02:08|copper|1||access:1|-|-|-|-|-|255
+P|2|9|gi1/0/10|02:00:00:00:02:09|copper|1||access:1|-|-|-|-|-|255
+P|2|10|sfp1/0/1|02:00:00:00:02:0A|fiber|1||access:1|-|-|-|-|-|255
+P|2|11|sfp1/0/2|02:00:00:00:02:0B|fiber|1||access:1|-|-|-|-|-|255
+V|2|1|default|-|1
+I|2|-|-
+SNMP|2|0|public|ro|NTS lab||0|-|2c
+OSPF|2|0|1|-|-
+RIP|2|0|2|0|-
+STP|2|1|32768|rstp
+VOIP|2|sip||-|g711|0
+D|3|wifirouter|Router 1 (VPN+Wi-Fi)|390.0|290.0|-|-
+P|3|0|gi1/0/1|02:00:00:00:03:00|copper|1|LAN -> Switch Left|routed|192.168.10.1/24|PROTECT_LAN|-|-|-|24
+P|3|1|gi1/0/2|02:00:00:00:03:01|copper|1||access:1|-|-|-|-|-|255
+P|3|2|gi1/0/3|02:00:00:00:03:02|copper|1||access:1|-|-|-|-|-|255
+P|3|3|gi1/0/4|02:00:00:00:03:03|copper|1||access:1|-|-|-|-|-|255
+P|3|4|gi1/0/5|02:00:00:00:03:04|copper|1||access:1|-|-|-|-|-|255
+P|3|5|wlan0|02:00:00:00:03:05|wireless|1||access:1|-|-|-|-|CM|255
+V|3|1|default|10.88.0.1/24|1
+RT|3|192.168.20.0/24|-|tunnel1|1|static
+ACL|3|PROTECT_LAN|extended
+AR|3|PROTECT_LAN|deny|tcp|-|-|23
+AR|3|PROTECT_LAN|permit|ip|-|-|-
+TU|3|1|gre|10.88.0.1|10.88.0.2|172.16.10.1/30|1
+I|3|10|TS-AES256
+CM|3|CM|10|10.88.0.2|TS-AES256|-|nts-mirror-psk|1
+SNMP|3|0|public|ro|NTS lab||0|-|2c
+OSPF|3|0|1|-|-
+RIP|3|0|2|0|-
+STP|3|1|32768|rstp
+VOIP|3|sip||-|g711|0
+WIFI|3|1|VPN-Bridge|wpa2|bridge-vpn-2026|6|0|ap
+D|4|wep3ax|Media Bridge|575.0|290.0|-|-
+P|4|0|gi1/0/1|02:00:00:00:04:00|copper|1|Ethernet -> Router 2|access:1|-|-|-|-|-|255
+P|4|1|wlan0|02:00:00:00:04:01|wireless|1||access:1|-|-|-|-|-|255
+I|4|-|-
+SNMP|4|0|public|ro|NTS lab||0|-|2c
+OSPF|4|0|1|-|-
+RIP|4|0|2|0|-
+STP|4|1|32768|rstp
+VOIP|4|sip||-|g711|0
+WIFI|4|1|VPN-Bridge|wpa2|bridge-vpn-2026|6|0|client-bridge
+D|5|esr100|Router 2 (Mirror VPN)|755.0|290.0|-|-
+P|5|0|gi1/0/1|02:00:00:00:05:00|copper|1|Transit -> Media Bridge|routed|10.88.0.2/24|-|-|-|CM|24
+P|5|1|gi1/0/2|02:00:00:00:05:01|copper|1|LAN -> Switch Right|routed|192.168.20.1/24|PROTECT_LAN|-|-|-|24
+P|5|2|gi1/0/3|02:00:00:00:05:02|copper|1||routed|-|-|-|-|-|255
+P|5|3|gi1/0/4|02:00:00:00:05:03|copper|1||routed|-|-|-|-|-|255
+P|5|4|gi1/0/5|02:00:00:00:05:04|copper|1||routed|-|-|-|-|-|255
+P|5|5|gi1/0/6|02:00:00:00:05:05|copper|1||routed|-|-|-|-|-|255
+P|5|6|gi1/0/7|02:00:00:00:05:06|copper|1||routed|-|-|-|-|-|255
+P|5|7|gi1/0/8|02:00:00:00:05:07|copper|1||routed|-|-|-|-|-|255
+P|5|8|gi1/0/9|02:00:00:00:05:08|copper|1||routed|-|-|-|-|-|255
+P|5|9|gi1/0/10|02:00:00:00:05:09|copper|1||routed|-|-|-|-|-|255
+P|5|10|sfp1/0/1|02:00:00:00:05:0A|fiber|1||routed|-|-|-|-|-|255
+P|5|11|sfp1/0/2|02:00:00:00:05:0B|fiber|1||routed|-|-|-|-|-|255
+V|5|1|default|-|1
+RT|5|192.168.10.0/24|-|tunnel1|1|static
+ACL|5|PROTECT_LAN|extended
+AR|5|PROTECT_LAN|deny|tcp|-|-|23
+AR|5|PROTECT_LAN|permit|ip|-|-|-
+TU|5|1|gre|10.88.0.2|10.88.0.1|172.16.10.2/30|1
+I|5|10|TS-AES256
+CM|5|CM|10|10.88.0.1|TS-AES256|-|nts-mirror-psk|1
+SNMP|5|0|public|ro|NTS lab||0|-|2c
+OSPF|5|0|1|-|-
+RIP|5|0|2|0|-
+STP|5|1|32768|rstp
+VOIP|5|sip||-|g711|0
+D|6|mes2408|Switch Right|920.0|290.0|-|-
+P|6|0|gi1/0/1|02:00:00:00:06:00|copper|1||access:1|-|-|-|-|-|255
+P|6|1|gi1/0/2|02:00:00:00:06:01|copper|1||access:1|-|-|-|-|-|255
+P|6|2|gi1/0/3|02:00:00:00:06:02|copper|1||access:1|-|-|-|-|-|255
+P|6|3|gi1/0/4|02:00:00:00:06:03|copper|1||access:1|-|-|-|-|-|255
+P|6|4|gi1/0/5|02:00:00:00:06:04|copper|1||access:1|-|-|-|-|-|255
+P|6|5|gi1/0/6|02:00:00:00:06:05|copper|1||access:1|-|-|-|-|-|255
+P|6|6|gi1/0/7|02:00:00:00:06:06|copper|1||access:1|-|-|-|-|-|255
+P|6|7|gi1/0/8|02:00:00:00:06:07|copper|1||access:1|-|-|-|-|-|255
+P|6|8|gi1/0/9|02:00:00:00:06:08|copper|1||access:1|-|-|-|-|-|255
+P|6|9|gi1/0/10|02:00:00:00:06:09|copper|1||access:1|-|-|-|-|-|255
+P|6|10|sfp1/0/1|02:00:00:00:06:0A|fiber|1||access:1|-|-|-|-|-|255
+P|6|11|sfp1/0/2|02:00:00:00:06:0B|fiber|1||access:1|-|-|-|-|-|255
+V|6|1|default|-|1
+I|6|-|-
+SNMP|6|0|public|ro|NTS lab||0|-|2c
+OSPF|6|0|1|-|-
+RIP|6|0|2|0|-
+STP|6|1|32768|rstp
+VOIP|6|sip||-|g711|0
+D|7|pc|PC Right|1070.0|290.0|192.168.20.1|-
+P|7|0|eth0|02:00:00:00:07:00|copper|1||routed|192.168.20.10/24|-|-|-|-|24
+I|7|-|-
+SNMP|7|0|public|ro|NTS lab||0|-|2c
+OSPF|7|0|1|-|-
+RIP|7|0|2|0|-
+STP|7|1|32768|rstp
+VOIP|7|sip||-|g711|0
+L|1|1|0|2|0|straight
+L|2|2|1|3|0|straight
+L|3|4|0|5|0|straight
+L|4|5|1|6|0|straight
+L|5|6|1|7|0|straight

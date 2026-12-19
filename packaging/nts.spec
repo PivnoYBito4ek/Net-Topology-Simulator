@@ -1,5 +1,7 @@
+%global debug_package %{nil}
+
 Name:           nts
-Version:        1.4.8
+Version:        1.5.0
 Release:        1%{?dist}
 Summary:        Net Topology Simulator (NTS) — симулятор сетей с открытым кодом
 
@@ -23,15 +25,16 @@ Requires:       gtk3
 Requires:       mesa-libGL
 Requires:       mesa-libEGL
 Requires:       libxkbcommon
-Requires:       wayland
+Requires:       libwayland-client
+Requires:       libwayland-egl
 
 %description
-Альтернатива Cisco Packet Tracer с открытым кодом: топология,
-VLAN, маршрутизация (OSPF/RIP), ACL/IPsec, телефония, IoT, Wi-Fi
-и Media Bridge. Проект развивается и пока не является полной заменой.
+Net Topology Simulator (NTS) — симулятор сетей с открытым кодом: топология,
+VLAN, маршрутизация (OSPF/RIP), ACL/IPsec/GRE, СЗИ (NGFW, СКЗИ ГОСТ, IDS/IPS,
+SIEM, AAA), имитация атак, SNMP Manager / MIB Browser, телефония, IoT и Wi-Fi.
 
 %prep
-%autosetup -n Net-Packet-Tracer-%{version}
+%autosetup -n nts-%{version}
 
 %build
 cargo build --release --locked
@@ -40,6 +43,10 @@ cargo build --release --locked
 install -Dm0755 target/release/NTS %{buildroot}%{_bindir}/nts
 install -Dm0644 packaging/nts.desktop %{buildroot}%{_datadir}/applications/nts.desktop
 install -Dm0644 assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/nts.png
+install -dm0755 %{buildroot}%{_datadir}/nts/demos
+for f in demo_*.ept; do
+    [ -f "$f" ] && install -Dm0644 "$f" "%{buildroot}%{_datadir}/nts/demos/$(basename "$f")"
+done
 
 %files
 %license LICENSE
@@ -47,8 +54,12 @@ install -Dm0644 assets/icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/ap
 %{_bindir}/nts
 %{_datadir}/applications/nts.desktop
 %{_datadir}/icons/hicolor/512x512/apps/nts.png
+%{_datadir}/nts/demos/
 
 %changelog
+* Fri Dec 18 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.9-1
+- Исправлены зависимости Fedora RPM (libwayland-client/libwayland-egl вместо wayland), отключены debuginfo/debugsource
+- Единый дизайн и шрифты для Linux (Fedora KDE Plasma) и Windows, модуль ИБ (СЗИ/НПА РФ/атаки), IoT Монитор, оптимизация кэша
 * Fri Dec 11 2026 Net Topology Simulator (NTS) Contributors <contributors@nts.local> - 1.4.8-1
 - Зашифрованный трафик в Packet Info виден только снаружи (ESP); цепочка Media Bridge усилена IPsec/GRE/ACL
 

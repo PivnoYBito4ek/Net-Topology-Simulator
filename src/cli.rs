@@ -126,6 +126,11 @@ pub static SPECS: &[CmdSpec] = &[
     c!("show_crypto_sa", &["show", "crypto", "ipsec", "sa"], "", "Состояние IPsec SA", PRIV),
     c!("show_isakmp", &["show", "crypto", "isakmp", "sa"], "", "Состояние IKE SA", PRIV),
     c!("show_snmp", &["show", "snmp"], "", "Параметры SNMP", PRIV),
+    c!("show_snmp_traps", &["show", "snmp", "traps"], "", "Журнал принятых SNMP Trap (SNMP Manager)", USER_PRIV),
+    c!("test_snmp_trap", &["test", "snmp", "trap"], "STR", "Отправить тестовую SNMP-ловушку", PRIV),
+    c!("snmpget", &["snmpget"], "IP STR STR", "SNMP Get запрос (snmpget <ip> <community> <oid>)", USER_PRIV),
+    c!("snmpwalk", &["snmpwalk"], "IP STR STR", "SNMP Walk обход MIB (snmpwalk <ip> <community> [oid])", USER_PRIV),
+    c!("snmpset", &["snmpset"], "IP STR STR STR", "SNMP Set запись MIB (snmpset <ip> <community> <oid> <val>)", USER_PRIV),
     c!("show_cdp", &["show", "cdp", "neighbors"], "detail", "Соседи CDP/LLDP", PRIV),
     c!("show_stp", &["show", "spanning-tree"], "", "Состояние STP", PRIV),
     c!("show_mac", &["show", "mac", "address-table"], "", "Таблица MAC-адресов", PRIV),
@@ -519,6 +524,42 @@ impl CliSession {
                 let text = show_snmp(topo, dev_id);
                 self.push(LineKind::Normal, text);
             }
+            "show_snmp_traps" => {
+                let text = show_snmp_traps(topo, dev_id);
+                self.push(LineKind::Normal, text);
+            }
+            "test_snmp_trap" => {
+                let kind = match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("coldstart") => SnmpTrapKind::ColdStart,
+                    Some("warmstart") => SnmpTrapKind::WarmStart,
+                    Some("linkdown") => SnmpTrapKind::LinkDown,
+                    Some("linkup") => SnmpTrapKind::LinkUp,
+                    Some("auth") | Some("authfail") => SnmpTrapKind::AuthFailure,
+                    Some("config") => SnmpTrapKind::ConfigChange,
+                    _ => SnmpTrapKind::TestTrap,
+                };
+                let note = if args.len() > 1 {
+                    args[1..].join(" ")
+                } else {
+                    String::new()
+                };
+                match crate::snmp::emit_test_trap(topo, dev_id, kind, &note) {
+                    Ok(n) if n > 0 => self.ok(format!(
+                        "SNMP Trap {} ({}) отправлен и доставлен {} получателям",
+                        kind.name(),
+                        kind.oid(),
+                        n
+                    )),
+                    Ok(_) => self.err(
+                        "SNMP Trap отправлен, но ни один SNMP Manager (UDP 162) его не принял (проверьте маршрут/ACL/приёмник)"
+                            .to_string(),
+                    ),
+                    Err(e) => self.err(e),
+                }
+            }
+            "snmpget" => self.do_snmp_cli(topo, args, "get"),
+            "snmpwalk" => self.do_snmp_cli(topo, args, "walk"),
+            "snmpset" => self.do_snmp_cli(topo, args, "set"),
             "voip_sip_server" => {
                 let Some(ip) = args.first().and_then(|s| parse_ip(s)) else {
                     self.err("Укажите IP-адрес SIP-сервера");
@@ -743,6 +784,7 @@ impl CliSession {
                     let cfg = d.running_config();
                     d.saved_config = Some(cfg);
                 }
+                crate::snmp::notify_config_change(topo, dev_id, "write memory (running-config -> startup-config)");
                 self.ok("Building configuration...\n[OK] Конфигурация сохранена в NVRAM");
             }
             "hostname" => {
@@ -756,8 +798,9 @@ impl CliSession {
                 }
                 let name = args[0].clone();
                 if let Some(d) = topo.device_mut(dev_id) {
-                    d.name = name;
+                    d.name = name.clone();
                 }
+                crate::snmp::notify_config_change(topo, dev_id, &format!("hostname {name}"));
             }
             "interface" => self.enter_interface(topo, args),
             "vlan_cmd" => self.enter_vlan(topo, args),
@@ -791,18 +834,35 @@ impl CliSession {
                 }
             }
             "snmp_host" => {
-                let Some(ip) = args.first().and_then(|s| parse_ip(s)) else {
-                    self.err("Укажите IP-адрес получателя ловушек");
-                    return;
-                };
-                if let Some(d) = topo.device_mut(dev_id) {
-                    d.snmp.enabled = true;
-                    d.snmp.host = if neg { None } else { Some(ip) };
-                    if d.snmp.host.is_some() {
-                        self.ok(format!("SNMP host {ip} добавлен"));
-                    } else {
+                if neg {
+                    let ip = args.first().and_then(|s| parse_ip(s));
+                    if let Some(d) = topo.device_mut(dev_id) {
+                        d.snmp.remove_trap_host(ip);
                         self.ok("SNMP host удалён");
                     }
+                    return;
+                }
+                let Some(ip) = args.first().and_then(|s| parse_ip(s)) else {
+                    self.err("Укажите IP-адрес получателя ловушек: snmp-server host <IP> [version 1|2c|3] [community]");
+                    return;
+                };
+                let mut ver: Option<String> = None;
+                let mut comm: Option<String> = None;
+                let mut idx = 1usize;
+                while idx < args.len() {
+                    if args[idx].eq_ignore_ascii_case("version") {
+                        if let Some(v) = args.get(idx + 1) {
+                            ver = Some(v.trim_start_matches('v').to_string());
+                            idx += 2;
+                            continue;
+                        }
+                    }
+                    comm = Some(args[idx].clone());
+                    idx += 1;
+                }
+                if let Some(d) = topo.device_mut(dev_id) {
+                    d.snmp.add_trap_host(ip, ver.as_deref(), comm.as_deref());
+                    self.ok(format!("SNMP host {ip} добавлен"));
                 }
             }
             "stp_mode" => {
@@ -864,7 +924,18 @@ impl CliSession {
             // ----- интерфейс -----
             "ip_address" => self.if_ip_address(topo, args, neg),
             "shutdown" => {
+                let prev_port = self.ctx_iface.as_ref().and_then(|ifn| {
+                    let norm = normalize_ifname(ifn);
+                    let d = topo.device(dev_id)?;
+                    let idx = d.port_index(&norm)?;
+                    Some((idx, d.ports[idx].enabled))
+                });
                 self.if_simple(topo, |p| p.enabled = neg, |v| v.enabled = neg, |t| t.enabled = neg);
+                if let Some((idx, was_en)) = prev_port {
+                    if was_en != neg {
+                        crate::snmp::notify_port_state_change(topo, dev_id, idx, neg);
+                    }
+                }
             }
             "description" => {
                 let text = args.join(" ");
@@ -998,7 +1069,8 @@ impl CliSession {
         let mut general = vec![
             "enable", "disable", "exit", "end", "help", "configure", "hostname",
             "interface", "ip_address", "description", "shutdown", "ping",
-            "traceroute", "show_version", "show_run", "show_start", "write",
+            "traceroute", "snmpget", "snmpwalk", "snmpset", "show_snmp_traps",
+            "show_version", "show_run", "show_start", "write",
             "copy_run_start", "show_ip_brief", "show_interfaces", "show_if_status",
             "show_arp", "show_clock", "show_users", "show_cdp", "do",
         ];
@@ -1056,7 +1128,7 @@ impl CliSession {
                 "МАРШРУТИЗАТОР: SNMP",
                 vec![
                     "snmp_community", "snmp_location", "snmp_contact", "snmp_traps",
-                    "snmp_host", "show_snmp",
+                    "snmp_host", "show_snmp", "test_snmp_trap",
                 ],
             ));
         }
@@ -1780,8 +1852,8 @@ impl CliSession {
     fn cfg_snmp_community(&mut self, topo: &mut Topology, args: &[String], neg: bool) {
         if neg {
             if let Some(d) = topo.device_mut(self.dev) {
-                d.snmp.enabled = false;
-                self.ok("SNMP выключен");
+                d.snmp.remove_community(args.first().map(|s| s.as_str()));
+                self.ok("SNMP community удалена");
             }
             return;
         }
@@ -1795,11 +1867,89 @@ impl CliSession {
             return;
         }
         if let Some(d) = topo.device_mut(self.dev) {
-            d.snmp.enabled = true;
-            d.snmp.community = comm.clone();
-            d.snmp.access = access.clone();
+            d.snmp.set_community(comm, &access);
         }
         self.ok(format!("SNMP community «{}» ({access})", args[0]));
+    }
+
+    fn do_snmp_cli(&mut self, topo: &mut Topology, args: &[String], kind: &str) {
+        match kind {
+            "get" => {
+                if args.len() < 3 {
+                    self.err("Синтаксис: snmpget <ip|host> <community> <oid>");
+                    return;
+                }
+                let req = crate::snmp::SnmpRequest {
+                    target: args[0].clone(),
+                    port: 161,
+                    community: args[1].clone(),
+                    version: "2c".to_string(),
+                    oid: args[2].clone(),
+                    op: crate::snmp::SnmpOp::Get,
+                };
+                match crate::snmp::execute_request(topo, self.dev, &req) {
+                    Ok(res) => {
+                        for r in res.rows {
+                            self.ok(format!("{} ({}) = {}: {}", r.name, r.oid, r.asn_type, r.value));
+                        }
+                    }
+                    Err(e) => self.err(e),
+                }
+            }
+            "walk" => {
+                if args.len() < 2 {
+                    self.err("Синтаксис: snmpwalk <ip|host> <community> [oid]");
+                    return;
+                }
+                let oid = args.get(2).cloned().unwrap_or_else(|| ".1.3.6.1.2.1.1".to_string());
+                let req = crate::snmp::SnmpRequest {
+                    target: args[0].clone(),
+                    port: 161,
+                    community: args[1].clone(),
+                    version: "2c".to_string(),
+                    oid,
+                    op: crate::snmp::SnmpOp::Walk,
+                };
+                match crate::snmp::execute_request(topo, self.dev, &req) {
+                    Ok(res) => {
+                        let mut out = String::new();
+                        for r in &res.rows {
+                            out.push_str(&format!("{} ({}) = {}: {}\n", r.name, r.oid, r.asn_type, r.value));
+                        }
+                        out.push_str(&format!("Всего объектов: {}", res.rows.len()));
+                        self.push(LineKind::Normal, out);
+                    }
+                    Err(e) => self.err(e),
+                }
+            }
+            "set" => {
+                if args.len() < 4 {
+                    self.err("Синтаксис: snmpset <ip|host> <rw-community> <oid> <значение>");
+                    return;
+                }
+                let val = args[3..].join(" ");
+                let req = crate::snmp::SnmpRequest {
+                    target: args[0].clone(),
+                    port: 161,
+                    community: args[1].clone(),
+                    version: "2c".to_string(),
+                    oid: args[2].clone(),
+                    op: crate::snmp::SnmpOp::Set {
+                        value_type: "Auto".to_string(),
+                        value: val,
+                    },
+                };
+                match crate::snmp::execute_request(topo, self.dev, &req) {
+                    Ok(res) => {
+                        for r in res.rows {
+                            self.ok(format!("SET OK: {} ({}) = {}: {}", r.name, r.oid, r.asn_type, r.value));
+                        }
+                    }
+                    Err(e) => self.err(e),
+                }
+            }
+            _ => {}
+        }
     }
 
     fn cfg_crypto_map(&mut self, topo: &mut Topology, args: &[String]) {
@@ -3090,20 +3240,68 @@ pub fn show_snmp(topo: &Topology, dev: DevId) -> String {
     if !d.snmp.enabled {
         return "SNMP агент выключен\n".to_string();
     }
+    let comms = d
+        .snmp
+        .effective_communities()
+        .into_iter()
+        .map(|(c, a)| format!("{c} ({a})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let hosts = {
+        let hs = d.snmp.effective_trap_hosts();
+        if hs.is_empty() {
+            "—".to_string()
+        } else {
+            hs.into_iter()
+                .map(|(ip, v, c)| format!("{ip} [v{v}, {c}]"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
     format!(
-        "SNMP агент: включён (v{})\nCommunity: {} ({})\nLocation: {}\nContact: {}\nЛовушки: {}\nПолучатель: {}\nsysDescr: {}\n",
+        "SNMP агент: включён (v{})\nCommunities: {}\nLocation: {}\nContact: {}\nЛовушки: {}\nПолучатели (Trap hosts): {}\nПакеты: In={} Out={} BadCommunity={} Traps={}\nsysDescr: {}\n",
         d.snmp.version,
-        d.snmp.community,
-        d.snmp.access,
-        d.snmp.location,
+        comms,
+        if d.snmp.location.is_empty() { "—" } else { &d.snmp.location },
         if d.snmp.contact.is_empty() { "—" } else { &d.snmp.contact },
         if d.snmp.traps { "включены" } else { "выключены" },
-        d.snmp
-            .host
-            .map(|h| h.to_string())
-            .unwrap_or_else(|| "—".to_string()),
+        hosts,
+        d.snmp.in_pkts,
+        d.snmp.out_pkts,
+        d.snmp.bad_communities,
+        d.snmp.out_traps,
         d.version_line()
     )
+}
+
+pub fn show_snmp_traps(topo: &Topology, dev: DevId) -> String {
+    let Some(d) = topo.device(dev) else {
+        return String::new();
+    };
+    let mut s = format!(
+        "SNMP Manager (Trap Receiver UDP {}): {}\n",
+        d.snmp_manager.port,
+        if d.snmp_manager.enabled { "ВКЛЮЧЁН" } else { "ВЫКЛЮЧЕН" }
+    );
+    if d.snmp_manager.traps.is_empty() {
+        s.push_str("Журнал принятых SNMP Trap пуст.\n");
+        return s;
+    }
+    for t in &d.snmp_manager.traps {
+        s.push_str(&format!(
+            "#{} [v{} | {}] от {} ({}) -> {} | {} ({})\n    {}\n",
+            t.id,
+            t.version,
+            t.community,
+            t.agent_name,
+            t.src_ip,
+            t.dst_ip,
+            t.kind.name(),
+            t.trap_oid,
+            t.summary
+        ));
+    }
+    s
 }
 
 pub fn show_cdp(topo: &Topology, dev: DevId) -> String {
@@ -3133,17 +3331,26 @@ pub fn show_stp(topo: &Topology, dev: DevId) -> String {
     if !d.stp.enabled {
         return "Spanning-tree выключен\n".to_string();
     }
-    let switches: Vec<&Device> = topo.devices.values().filter(|x| x.kind.is_switch()).collect();
+    let switches: Vec<&Device> = topo
+        .devices
+        .values()
+        .filter(|x| x.kind.is_switch() && x.stp.enabled)
+        .collect();
     let root = switches
         .iter()
         .min_by_key(|x| (x.stp.priority, x.id))
         .copied();
     let is_root = root.map(|r| r.id == dev).unwrap_or(false);
+    let blocked = engine::stp_blocked_links(topo);
+    let root_prio = root.map(|r| r.stp.priority).unwrap_or(d.stp.priority);
+    let root_mac = root
+        .and_then(|r| r.ports.first().map(|p| p.mac.clone()))
+        .unwrap_or_else(|| d.ports.first().map(|p| p.mac.clone()).unwrap_or_default());
     let mut s = format!(
         "Spanning tree enabled protocol {}\nRoot ID    Priority    {}\n           Address     {}\n",
         d.stp.mode.to_uppercase(),
-        d.stp.priority,
-        d.ports.first().map(|p| p.mac.clone()).unwrap_or_default()
+        root_prio,
+        root_mac
     );
     if is_root {
         s.push_str("           This bridge is the root\n");
@@ -3155,17 +3362,32 @@ pub fn show_stp(topo: &Topology, dev: DevId) -> String {
     ));
     s.push_str("Interface        Role Sts Cost      Prio.Nbr Type\n");
     for (i, p) in d.ports.iter().enumerate() {
-        if topo.link_at_port(dev, i).is_none() {
+        let Some(link) = topo.link_at_port(dev, i) else {
             continue;
-        }
+        };
+        let is_blk = blocked.contains(&link.id);
+        let role = if is_blk {
+            "Altn"
+        } else if is_root {
+            "Desg"
+        } else {
+            "Root"
+        };
+        let sts = if is_blk { "BLK" } else { "FWD" };
+        let cost = engine::stp_port_cost(p.media);
+        let link_type = match p.media {
+            PortMedia::Fiber => "P2p",
+            PortMedia::Wireless => "Shr",
+            PortMedia::Copper => "P2p",
+        };
         s.push_str(&format!(
             "{:<16} {:<4} {:<3} {:<9} {:<7} {}\n",
             p.name,
-            if is_root { "Desg" } else { "Root" },
-            "FWD",
-            20000,
+            role,
+            sts,
+            cost,
             128 + i,
-            if p.media == PortMedia::Fiber { "P2p" } else { "P2p" }
+            link_type
         ));
     }
     s

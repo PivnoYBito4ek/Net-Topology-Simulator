@@ -158,8 +158,153 @@ pub struct L2Map {
     port_domains: BTreeMap<(DevId, usize), Vec<usize>>,
 }
 
+/// Стоимость порта STP (IEEE 802.1D): Fiber=4, Copper=19, Wireless=100.
+pub fn stp_port_cost(media: PortMedia) -> u32 {
+    match media {
+        PortMedia::Fiber => 4,
+        PortMedia::Copper => 19,
+        PortMedia::Wireless => 100,
+    }
+}
+
+/// Вычисляет избыточные межкоммутаторные связи, заблокированные протоколом STP:
+/// учитывает совместимость VLAN (`link_vlans`) и стоимость портов (Dijkstra от Root Bridge
+/// с минимальным `(priority, dev_id)`), блокируя петлевые связи вне остовного дерева.
+pub fn stp_blocked_links(topo: &Topology) -> HashSet<LinkId> {
+    let mut blocked: HashSet<LinkId> = HashSet::new();
+    let stp_switches: Vec<DevId> = topo
+        .devices
+        .values()
+        .filter(|d| d.kind.is_switch() && d.stp.enabled)
+        .map(|d| d.id)
+        .collect();
+    if stp_switches.len() < 2 {
+        return blocked;
+    }
+    let mut global_vec: Vec<u16> = vec![1];
+    for d in topo.devices.values() {
+        for v in d.vlans.keys() {
+            if !global_vec.contains(v) {
+                global_vec.push(*v);
+            }
+        }
+        for p in &d.ports {
+            match &p.mode {
+                PortMode::Access(v) => {
+                    if !global_vec.contains(v) {
+                        global_vec.push(*v);
+                    }
+                }
+                PortMode::Trunk { native, allowed } => {
+                    if !global_vec.contains(native) {
+                        global_vec.push(*native);
+                    }
+                    for a in allowed {
+                        if !global_vec.contains(a) {
+                            global_vec.push(*a);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    global_vec.sort_unstable();
+    global_vec.dedup();
+
+    let sw_set: HashSet<DevId> = stp_switches.iter().copied().collect();
+    let mut sw_links: Vec<&Link> = topo
+        .links
+        .iter()
+        .filter(|l| {
+            if !sw_set.contains(&l.a.dev) || !sw_set.contains(&l.b.dev) {
+                return false;
+            }
+            let (Some(da), Some(db)) = (topo.device(l.a.dev), topo.device(l.b.dev)) else {
+                return false;
+            };
+            let (Some(pa), Some(pb)) = (da.ports.get(l.a.port), db.ports.get(l.b.port)) else {
+                return false;
+            };
+            if !pa.enabled || !pb.enabled {
+                return false;
+            }
+            !link_vlans(&da.eff_mode(l.a.port), &db.eff_mode(l.b.port), &global_vec).is_empty()
+        })
+        .collect();
+    sw_links.sort_by_key(|l| l.id);
+
+    let mut visited_global: HashSet<DevId> = HashSet::new();
+    let mut sorted_sw = stp_switches;
+    sorted_sw.sort_by_key(|id| {
+        let prio = topo.device(*id).map(|d| d.stp.priority).unwrap_or(32768);
+        (prio, *id)
+    });
+
+    for root in sorted_sw {
+        if visited_global.contains(&root) {
+            continue;
+        }
+        // Dijkstra от Root Bridge по стоимости портов: выбираем кратчайшее дерево (Spanning Tree).
+        let mut dist: BTreeMap<DevId, u32> = BTreeMap::new();
+        let mut parent_link: BTreeMap<DevId, LinkId> = BTreeMap::new();
+        let mut comp_nodes: HashSet<DevId> = HashSet::new();
+        let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u16, DevId, LinkId)>> =
+            std::collections::BinaryHeap::new();
+
+        dist.insert(root, 0);
+        heap.push(std::cmp::Reverse((0, 0, root, 0)));
+
+        while let Some(std::cmp::Reverse((cost, _, u, via_lid))) = heap.pop() {
+            if !comp_nodes.insert(u) {
+                continue;
+            }
+            visited_global.insert(u);
+            if via_lid != 0 {
+                parent_link.insert(u, via_lid);
+            }
+            for l in &sw_links {
+                let (v, port_idx) = if l.a.dev == u {
+                    (l.b.dev, l.a.port)
+                } else if l.b.dev == u {
+                    (l.a.dev, l.b.port)
+                } else {
+                    continue;
+                };
+                if comp_nodes.contains(&v) {
+                    continue;
+                }
+                let step_cost = topo
+                    .device(u)
+                    .and_then(|d| d.ports.get(port_idx))
+                    .map(|p| stp_port_cost(p.media))
+                    .unwrap_or(19);
+                let next_cost = cost.saturating_add(step_cost);
+                let prio = topo.device(v).map(|d| d.stp.priority).unwrap_or(32768);
+                if dist.get(&v).map(|&c| next_cost < c).unwrap_or(true) {
+                    dist.insert(v, next_cost);
+                    heap.push(std::cmp::Reverse((next_cost, prio, v, l.id)));
+                }
+            }
+        }
+
+        let tree_links: HashSet<LinkId> = parent_link.values().copied().collect();
+        for l in &sw_links {
+            if comp_nodes.contains(&l.a.dev)
+                && comp_nodes.contains(&l.b.dev)
+                && !tree_links.contains(&l.id)
+            {
+                blocked.insert(l.id);
+            }
+        }
+    }
+
+    blocked
+}
+
 impl L2Map {
     pub fn build(topo: &Topology) -> Self {
+        let blocked_links = stp_blocked_links(topo);
         // Все VLAN, встречающиеся в топологии (для trunk allowed all).
         let mut global_vec: Vec<u16> = vec![1];
         for d in topo.devices.values() {
@@ -192,9 +337,12 @@ impl L2Map {
         global_vec.sort_unstable();
         global_vec.dedup();
 
-        // VLAN по каждой связи.
+        // VLAN по каждой связи (с учётом заблокированных STP связей).
         let mut link_vs: BTreeMap<LinkId, Vec<u16>> = BTreeMap::new();
         for l in &topo.links {
+            if blocked_links.contains(&l.id) {
+                continue;
+            }
             let (Some(da), Some(db)) = (topo.device(l.a.dev), topo.device(l.b.dev)) else {
                 continue;
             };
@@ -267,6 +415,7 @@ impl L2Map {
                 && d.kind != DevKind::Wep3ax
                 && d.kind != DevKind::Wep2acSmart
                 && d.kind != DevKind::WifiRouter
+                && d.kind != DevKind::IdsIps
                 && !d.kind.is_iot_gateway()
             {
                 continue;
@@ -280,6 +429,9 @@ impl L2Map {
                 }
             }
             for v in vlans {
+                if d.vlans.get(&v).map(|vl| !vl.enabled).unwrap_or(false) {
+                    continue;
+                }
                 let ports: Vec<usize> = d
                     .ports
                     .iter()
@@ -298,25 +450,23 @@ impl L2Map {
         }
 
         // Беспроводные ассоциации: wlan0 клиента или Media Bridge объединяется
-        // с wlan0 вышестоящей точки доступа только после аутентификации.
+        // с wlan0 вышестоящей точки доступа по всем общим VLAN (включая tagged trunk VLAN).
         for client in topo.devices.values() {
             let Some(peer) = wireless_peer(topo, client.id) else {
                 continue;
             };
-            let vlan_of = |dev_id: DevId, idx: usize| -> Option<u16> {
-                let dev = topo.device(dev_id)?;
-                let port = dev.ports.get(idx)?;
-                Some(match &port.mode {
-                    PortMode::Routed => 0,
-                    PortMode::Access(v) => *v,
-                    PortMode::Trunk { native, .. } => *native,
-                })
+            let Some(ap) = topo.device(peer.ap) else {
+                continue;
             };
-            if let (Some(vc), Some(va)) = (vlan_of(client.id, peer.client_port), vlan_of(peer.ap, peer.ap_port)) {
-                let ka = (client.id, peer.client_port, vc);
-                let kb = (peer.ap, peer.ap_port, va);
-                if let (Some(&ia), Some(&ib)) = (index.get(&ka), index.get(&kb)) {
-                    dsu.union(ia, ib);
+            let mc = client.eff_mode(peer.client_port);
+            let ma = ap.eff_mode(peer.ap_port);
+            for v in link_vlans(&mc, &ma, &global_vec) {
+                let ka = node_key(topo, client.id, peer.client_port, v);
+                let kb = node_key(topo, peer.ap, peer.ap_port, v);
+                if let (Some(ka), Some(kb)) = (ka, kb) {
+                    if let (Some(&ia), Some(&ib)) = (index.get(&ka), index.get(&kb)) {
+                        dsu.union(ia, ib);
+                    }
                 }
             }
         }
@@ -380,6 +530,43 @@ impl L2Map {
     pub fn link_comps(&self, id: LinkId) -> &[usize] {
         self.link_comps.get(&id).map(|v| v.as_slice()).unwrap_or(&[])
     }
+}
+
+/// Проверяет, принадлежат ли устройства `a` и `b` к одному L2-домену
+/// (с учётом VLAN-тегов, STP-блокировок и границ маршрутизаторов),
+/// и при совпадении возвращает реальный L2-путь между ними.
+pub fn l2_same_domain_path(topo: &Topology, a: DevId, b: DevId) -> Option<Vec<DevId>> {
+    if a == b {
+        return Some(vec![a]);
+    }
+    let l2 = L2Map::build(topo);
+    let da = topo.device(a)?;
+    let db = topo.device(b)?;
+    for (pa_idx, pa) in da.ports.iter().enumerate() {
+        if !pa.enabled {
+            continue;
+        }
+        let Some(doms_a) = l2.port_domains.get(&(a, pa_idx)) else {
+            continue;
+        };
+        for (pb_idx, pb) in db.ports.iter().enumerate() {
+            if !pb.enabled {
+                continue;
+            }
+            let Some(doms_b) = l2.port_domains.get(&(b, pb_idx)) else {
+                continue;
+            };
+            if doms_a.iter().any(|d| doms_b.contains(d)) {
+                if let Some(path) = l2_path(topo, &l2, a, b) {
+                    if !path.is_empty() {
+                        return Some(path);
+                    }
+                }
+                return Some(vec![a, b]);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
@@ -608,8 +795,85 @@ pub fn l2_path(topo: &Topology, l2: &L2Map, from: DevId, to: DevId) -> Option<Ve
 // Маршрутизация: статика + динамические OSPF-маршруты
 // ---------------------------------------------------------------------------
 
-/// Маршруты, вычисленные протоколом OSPF (по топологии и включённым
-/// на интерфейсах area).
+/// Стоимость интерфейса OSPF по типу среды (Fiber=1, Copper=10, Wireless=20).
+fn ospf_port_cost(media: PortMedia) -> u32 {
+    match media {
+        PortMedia::Fiber => 1,
+        PortMedia::Copper => 10,
+        PortMedia::Wireless => 20,
+    }
+}
+
+/// Находит всех L3-соседей маршрутизатора `dev` в общих L2-доменах (физические L3-порты
+/// И SVI `vlan<id>`, включая через коммутаторы и мосты).
+/// Возвращает `(local_iface_name, local_ospf_area, local_ip, neighbor_dev_id, neighbor_iface_name, neighbor_ospf_area, neighbor_ip, link_cost)`.
+fn l2_router_neighbors(
+    topo: &Topology,
+    l2: &L2Map,
+    dev: DevId,
+) -> Vec<(String, Option<u32>, Ipv4Addr, DevId, String, Option<u32>, Ipv4Addr, u32)> {
+    let Some(d) = topo.device(dev) else {
+        return Vec::new();
+    };
+    let area_of = |x: &Device, ifname: &str, net: Ipv4Net| -> Option<u32> {
+        if let Some(pi) = x.port_index(ifname) {
+            if let Some(a) = x.ports[pi].ospf_area {
+                return Some(a);
+            }
+        }
+        x.ospf
+            .networks
+            .iter()
+            .find(|(n, _)| n.contains(net.addr))
+            .map(|(_, a)| *a)
+    };
+    let cost_of = |x: &Device, ifname: &str| -> u32 {
+        x.port_index(ifname)
+            .and_then(|pi| x.ports.get(pi))
+            .map(|p| ospf_port_cost(p.media))
+            .unwrap_or(10)
+    };
+
+    let mut out = Vec::new();
+    for (ifa, net_a) in d.l3_ifaces() {
+        if normalize_ifname(&ifa).starts_with("tunnel") {
+            continue;
+        }
+        let Some(dom_a) = iface_domain(topo, l2, dev, &ifa) else { continue };
+        let area_a = area_of(d, &ifa, net_a);
+        let cost = cost_of(d, &ifa);
+        for (&rid, r) in &topo.devices {
+            if rid == dev || !(r.kind.supports_routing() || r.kind.is_switch()) {
+                continue;
+            }
+            for (ifb, net_b) in r.l3_ifaces() {
+                if normalize_ifname(&ifb).starts_with("tunnel") {
+                    continue;
+                }
+                if !net_a.contains(net_b.addr) && !net_b.contains(net_a.addr) {
+                    continue;
+                }
+                if iface_domain(topo, l2, rid, &ifb) == Some(dom_a) {
+                    let area_b = area_of(r, &ifb, net_b);
+                    out.push((
+                        ifa.clone(),
+                        area_a,
+                        net_a.addr,
+                        rid,
+                        ifb,
+                        area_b,
+                        net_b.addr,
+                        cost,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Маршруты, вычисленные протоколом OSPF (Dijkstra SPF по стоимости интерфейсов,
+/// соседство работает напрямую, через L2-коммутаторы и через SVI с проверкой совпадения area).
 pub fn ospf_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
     let Some(d) = topo.device(dev) else {
         return Vec::new();
@@ -617,32 +881,28 @@ pub fn ospf_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
     if !d.ospf.enabled {
         return Vec::new();
     }
+    let l2 = L2Map::build(topo);
     let mut best: BTreeMap<(Ipv4Addr, u8), Route> = BTreeMap::new();
-    let mut seen: HashSet<DevId> = HashSet::new();
-    seen.insert(dev);
-    let mut queue: VecDeque<(DevId, Ipv4Addr, u32)> = VecDeque::new();
+    let mut dist: BTreeMap<DevId, u32> = BTreeMap::new();
+    dist.insert(dev, 0);
+    let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u32, DevId, Ipv4Addr)>> =
+        std::collections::BinaryHeap::new();
 
-    for l in topo.links.iter().filter(|l| l.touches(dev)) {
-        let (lp, rid, rp) = if l.a.dev == dev {
-            (l.a.port, l.b.dev, l.b.port)
-        } else {
-            (l.b.port, l.a.dev, l.a.port)
-        };
-        let pa = &d.ports[lp];
+    for (_, area_a, _, rid, _, area_b, nip, cost) in l2_router_neighbors(topo, &l2, dev) {
         let Some(r) = topo.device(rid) else { continue };
-        let pb = &r.ports[rp];
-        if pa.ospf_area.is_none() || pb.ospf_area.is_none() || pa.ospf_area != pb.ospf_area {
+        if !r.ospf.enabled || area_a.is_none() || area_a != area_b {
             continue;
         }
-        if !r.ospf.enabled {
-            continue;
+        if dist.get(&rid).map(|&c| cost < c).unwrap_or(true) {
+            dist.insert(rid, cost);
+            heap.push(std::cmp::Reverse((cost, rid, nip)));
         }
-        let Some(n) = pb.ip else { continue };
-        seen.insert(rid);
-        queue.push_back((rid, n.addr, 1));
     }
 
-    while let Some((cur, first_hop, metric)) = queue.pop_front() {
+    while let Some(std::cmp::Reverse((metric, cur, first_hop))) = heap.pop() {
+        if dist.get(&cur).copied().unwrap_or(u32::MAX) < metric {
+            continue;
+        }
         let Some(cd) = topo.device(cur) else { continue };
         let mut nets: Vec<Ipv4Net> = cd.connected_nets().iter().map(|(n, _)| *n).collect();
         for (n, _) in &cd.ospf.networks {
@@ -676,21 +936,15 @@ pub fn ospf_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
                 }
             }
         }
-        for l in topo.links.iter().filter(|l| l.touches(cur)) {
-            let (lp, nid, rp) = if l.a.dev == cur {
-                (l.a.port, l.b.dev, l.b.port)
-            } else {
-                (l.b.port, l.a.dev, l.a.port)
-            };
+        for (_, area_a, _, nid, _, area_b, _, step_cost) in l2_router_neighbors(topo, &l2, cur) {
             let Some(nd) = topo.device(nid) else { continue };
-            if cd.ports[lp].ospf_area.is_none() || nd.ports[rp].ospf_area.is_none() {
+            if !nd.ospf.enabled || area_a.is_none() || area_a != area_b {
                 continue;
             }
-            if !nd.ospf.enabled || !nd.ports[rp].enabled {
-                continue;
-            }
-            if seen.insert(nid) {
-                queue.push_back((nid, first_hop, metric + 1));
+            let next_cost = metric.saturating_add(step_cost);
+            if dist.get(&nid).map(|&c| next_cost < c).unwrap_or(true) {
+                dist.insert(nid, next_cost);
+                heap.push(std::cmp::Reverse((next_cost, nid, first_hop)));
             }
         }
     }
@@ -698,7 +952,7 @@ pub fn ospf_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
     best.into_values().collect()
 }
 
-/// Маршруты RIPv2: сети, анонсируемые RIP-маршрутизаторами.
+/// Маршруты RIPv2: сети, анонсируемые RIP-маршрутизаторами (через L2-коммутаторы и SVI).
 pub fn rip_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
     let Some(d) = topo.device(dev) else {
         return Vec::new();
@@ -706,6 +960,7 @@ pub fn rip_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
     if !d.rip.enabled {
         return Vec::new();
     }
+    let l2 = L2Map::build(topo);
     let advertised = |r: &Device| -> Vec<Ipv4Net> {
         let mut nets: Vec<Ipv4Net> = r
             .connected_nets()
@@ -731,26 +986,25 @@ pub fn rip_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
     seen.insert(dev);
     let mut queue: VecDeque<(DevId, Ipv4Addr, u32)> = VecDeque::new();
 
-    for l in topo.links.iter().filter(|l| l.touches(dev)) {
-        let (lp, rid, rp) = if l.a.dev == dev {
-            (l.a.port, l.b.dev, l.b.port)
-        } else {
-            (l.b.port, l.a.dev, l.a.port)
-        };
+    for (ifa, _, pip, rid, ifb, _, nip, _) in l2_router_neighbors(topo, &l2, dev) {
         let Some(pb) = topo.device(rid) else { continue };
         if !pb.rip.enabled {
             continue;
         }
-        let (Some(pip), Some(nip)) = (d.ports[lp].ip, pb.ports[rp].ip) else {
-            continue;
-        };
-        if !d.rip.networks.is_empty()
-            && !d.rip.networks.iter().any(|n| n.contains(pip.addr))
-        {
+        let pname_a = normalize_ifname(&ifa);
+        let pname_b = normalize_ifname(&ifb);
+        if d.rip.passive.contains(&pname_a) || pb.rip.passive.contains(&pname_b) {
             continue;
         }
-        seen.insert(rid);
-        queue.push_back((rid, nip.addr, 1));
+        if !d.rip.networks.is_empty() && !d.rip.networks.iter().any(|n| n.contains(pip)) {
+            continue;
+        }
+        if !pb.rip.networks.is_empty() && !pb.rip.networks.iter().any(|n| n.contains(nip)) {
+            continue;
+        }
+        if seen.insert(rid) {
+            queue.push_back((rid, nip, 1));
+        }
     }
 
     while let Some((cur, first_hop, metric)) = queue.pop_front() {
@@ -781,14 +1035,20 @@ pub fn rip_routes(topo: &Topology, dev: DevId) -> Vec<Route> {
                 }
             }
         }
-        for l in topo.links.iter().filter(|l| l.touches(cur)) {
-            let (lp, nid, rp) = if l.a.dev == cur {
-                (l.a.port, l.b.dev, l.b.port)
-            } else {
-                (l.b.port, l.a.dev, l.a.port)
-            };
+        for (ifa, _, pip, nid, ifb, _, nip, _) in l2_router_neighbors(topo, &l2, cur) {
             let Some(nd) = topo.device(nid) else { continue };
-            if !nd.rip.enabled || !cd.ports[lp].enabled || !nd.ports[rp].enabled {
+            if !nd.rip.enabled {
+                continue;
+            }
+            let pname_a = normalize_ifname(&ifa);
+            let pname_b = normalize_ifname(&ifb);
+            if cd.rip.passive.contains(&pname_a) || nd.rip.passive.contains(&pname_b) {
+                continue;
+            }
+            if !cd.rip.networks.is_empty() && !cd.rip.networks.iter().any(|n| n.contains(pip)) {
+                continue;
+            }
+            if !nd.rip.networks.is_empty() && !nd.rip.networks.iter().any(|n| n.contains(nip)) {
                 continue;
             }
             if seen.insert(nid) {
@@ -807,13 +1067,19 @@ pub fn route_lookup(topo: &Topology, dev: DevId, dst: Ipv4Addr) -> Option<Route>
     if let Some(r) = d.route_lookup(dst) {
         candidates.push(r);
     }
-    // ПК/сервер: шлюз по умолчанию.
+    // ПК/сервер: шлюз по умолчанию (берём активный интерфейс с IP, включая wlan0).
     if d.kind.is_end_device() {
         if let Some(gw) = d.gateway {
+            let iface = d
+                .ports
+                .iter()
+                .find(|p| p.enabled && p.ip.is_some())
+                .or_else(|| d.ports.first())
+                .map(|p| p.name.clone());
             candidates.push(Route {
                 dest: Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0),
                 via: Some(gw),
-                iface: d.ports.first().map(|p| p.name.clone()),
+                iface,
                 metric: 10,
                 proto: RouteProto::Static,
                 admin: 1,
@@ -835,6 +1101,7 @@ pub fn route_lookup(topo: &Topology, dev: DevId, dst: Ipv4Addr) -> Option<Route>
             .prefix
             .cmp(&a.dest.prefix)
             .then(a.admin.cmp(&b.admin))
+            .then(a.metric.cmp(&b.metric))
     });
     candidates.into_iter().next()
 }
@@ -1006,12 +1273,25 @@ pub struct PingResult {
     /// Индекс в path устройства, на котором пакет отброшен (None при успехе).
     pub fail_hop: Option<usize>,
     pub fail_reason: String,
+    /// Внешний IP источника после NAT-трансляции (если применялся NAT PAT).
+    pub nat_outside_ip: Option<Ipv4Addr>,
+    /// Идентификатор NAT-маршрутизатора, выполнившего трансляцию.
+    pub nat_router: Option<DevId>,
 }
 
 impl PingResult {
     fn fail(msg: impl Into<String>) -> Self {
         Self {
             success: false,
+            message: msg.into(),
+            ..Default::default()
+        }
+    }
+
+    fn fail_at(dev: DevId, msg: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            path: vec![dev],
             message: msg.into(),
             ..Default::default()
         }
@@ -1038,18 +1318,20 @@ fn find_acl_deny(
     src: Ipv4Addr,
     dst: Ipv4Addr,
     proto: &str,
+    dport: Option<u16>,
 ) -> Option<String> {
     let d = topo.device(dev)?;
     let idx = d.port_index(iface)?;
     let p = &d.ports[idx];
     let name = if dir_in { p.acl_in.as_ref() } else { p.acl_out.as_ref() }?;
     let acl = d.acl(name)?;
-    if acl.permits(proto, src, dst, None) {
+    if acl.permits(proto, src, dst, dport) {
         None
     } else {
+        let port_str = dport.map(|pt| format!(":{pt}")).unwrap_or_default();
         Some(format!(
-            "ACL {} отклонил {} {} -> {} ({})",
-            acl.name, proto, src, dst, if dir_in { "in" } else { "out" }
+            "ACL {} отклонил {} {} -> {}{} ({})",
+            acl.name, proto, src, dst, port_str, if dir_in { "in" } else { "out" }
         ))
     }
 }
@@ -1118,19 +1400,53 @@ fn ipsec_check(
         if !matches {
             continue;
         }
-        // Ищем парную конфигурацию у пира.
+        // Симметричная проверка парной конфигурации у пира:
+        // включена crypto map, совпадают PSK и transform-set, peer указывает на нас,
+        // crypto map применена к активному порту и крипто-ACL пира разрешает обратный трафик.
+        let local_ips: Vec<Ipv4Addr> = d
+            .l3_ifaces()
+            .into_iter()
+            .map(|(_, n)| n.addr)
+            .chain(d.tunnels.iter().filter_map(|t| t.source))
+            .collect();
         let peer_ok = owner_of_ip(topo, m.peer)
             .and_then(|(pid, _)| topo.device(pid))
             .map(|peer| {
-                peer.ipsec
-                    .maps
-                    .iter()
-                    .any(|pm| pm.enabled && pm.psk == m.psk)
+                peer.ipsec.maps.iter().any(|pm| {
+                    if !pm.enabled || pm.psk != m.psk {
+                        return false;
+                    }
+                    if !pm.transform.eq_ignore_ascii_case(&m.transform) {
+                        return false;
+                    }
+                    if !local_ips.is_empty() && !local_ips.contains(&pm.peer) {
+                        return false;
+                    }
+                    let applied = peer.ports.iter().any(|pp| {
+                        pp.enabled
+                            && pp
+                                .crypto_map
+                                .as_deref()
+                                .map(|n| n.eq_ignore_ascii_case(&pm.name))
+                                .unwrap_or(false)
+                    });
+                    if !applied {
+                        return false;
+                    }
+                    let rev_acl_ok = match &pm.acl {
+                        Some(name) => peer
+                            .acl(name)
+                            .map(|a| a.permits("ip", dst, src, None))
+                            .unwrap_or(true),
+                        None => true,
+                    };
+                    rev_acl_ok
+                })
             })
             .unwrap_or(false);
         if !peer_ok {
             return Err(format!(
-                "IPsec: фаза 2 не поднята (нет SA с пиром {})",
+                "IPsec: фаза 2 не поднята (несовпадение SA/PSK/transform/peer с {})",
                 m.peer
             ));
         }
@@ -1139,7 +1455,15 @@ fn ipsec_check(
     Ok(false)
 }
 
-fn tunnel_up(topo: &Topology, _dev: DevId, tunnel: &Tunnel) -> Result<DevId, String> {
+fn tunnel_up(
+    topo: &Topology,
+    dev: DevId,
+    tunnel: &Tunnel,
+    depth: u8,
+) -> Result<(DevId, Vec<DevId>, bool), String> {
+    if depth >= 2 {
+        return Err(format!("tunnel{}: превышена глубина инкапсуляции", tunnel.id));
+    }
     let (Some(src_ip), Some(dst_ip)) = (tunnel.source, tunnel.dest) else {
         return Err(format!("tunnel{}: не заданы source/destination", tunnel.id));
     };
@@ -1158,7 +1482,28 @@ fn tunnel_up(topo: &Topology, _dev: DevId, tunnel: &Tunnel) -> Result<DevId, Str
             tunnel.id, remote.name
         ));
     }
-    Ok(remote_id)
+    // Реальная маршрутизация underlay-пакета (tunnel.source -> tunnel.dest) через сеть!
+    let underlay_proto = match tunnel.mode {
+        TunnelMode::Gre => "gre",
+        TunnelMode::Ipip => "ipip",
+    };
+    let underlay = simulate_transport_inner(
+        topo,
+        dev,
+        dst_ip,
+        None,
+        underlay_proto,
+        None,
+        depth + 1,
+        false,
+    );
+    if !underlay.success {
+        return Err(format!(
+            "tunnel{}: underlay {} -> {} недоступен ({})",
+            tunnel.id, src_ip, dst_ip, underlay.message
+        ));
+    }
+    Ok((remote_id, underlay.path, underlay.encrypted))
 }
 
 /// Симуляция ping. `src_iface` — предпочтительный интерфейс источника.
@@ -1294,7 +1639,79 @@ pub fn simulate_ping(
     dst: Ipv4Addr,
     source_iface: Option<&str>,
 ) -> PingResult {
-    let mut r = simulate_ping_inner(topo, src, dst, source_iface);
+    simulate_transport_bidirectional(topo, src, dst, source_iface, "icmp", None)
+}
+
+/// Двусторонняя проверка сетевой связности (прямой запрос + обратный ответ,
+/// с двухэтапной проверкой де-NAT: `dst -> nat_outside` и `nat_router -> src_ip`).
+pub fn simulate_transport_bidirectional(
+    topo: &Topology,
+    src: DevId,
+    dst: Ipv4Addr,
+    source_iface: Option<&str>,
+    proto: &str,
+    dport: Option<u16>,
+) -> PingResult {
+    let mut fwd = simulate_transport(topo, src, dst, source_iface, proto, dport);
+    if !fwd.success {
+        return fwd;
+    }
+    let Some(src_ip) = fwd.source else {
+        return fwd;
+    };
+    if src_ip == dst {
+        return fwd;
+    }
+    let Some((dst_dev, _)) = owner_of_ip(topo, dst) else {
+        return fwd;
+    };
+    if dst_dev == src {
+        return fwd;
+    }
+    let reply_proto = if proto == "icmp" { "icmp-reply" } else { proto };
+    if let (Some(nat_dev), Some(nat_out)) = (fwd.nat_router, fwd.nat_outside_ip) {
+        // Этап 1: ответ от получателя до внешнего интерфейса NAT-роутера.
+        let rev1 = simulate_transport_inner(topo, dst_dev, nat_out, None, reply_proto, None, 0, true);
+        if !rev1.success {
+            fwd.success = false;
+            fwd.message = format!("Обратный маршрут до NAT ({nat_out}) недоступен: {}", rev1.message);
+            fwd.fail_reason = fwd.message.clone();
+            fwd.fail_hop = Some(fwd.path.len().saturating_sub(1));
+            return fwd;
+        }
+        // Этап 2: де-NAT доставка от NAT-роутера до внутреннего узла src_ip (с проверкой LAN-маршрута и ACL).
+        let rev2 = simulate_transport_inner(topo, nat_dev, src_ip, None, reply_proto, None, 0, true);
+        if !rev2.success {
+            fwd.success = false;
+            fwd.message = format!("Обратный маршрут после де-NAT до {src_ip} недоступен: {}", rev2.message);
+            fwd.fail_reason = fwd.message.clone();
+            fwd.fail_hop = Some(fwd.path.len().saturating_sub(1));
+            return fwd;
+        }
+        fwd.rtt_ms = fwd.rtt_ms.saturating_add(rev1.rtt_ms).saturating_add(rev2.rtt_ms);
+        return fwd;
+    }
+    let rev = simulate_transport_inner(topo, dst_dev, src_ip, None, reply_proto, None, 0, true);
+    if !rev.success {
+        fwd.success = false;
+        fwd.message = format!("Обратный маршрут (ответ) недоступен: {}", rev.message);
+        fwd.fail_reason = fwd.message.clone();
+        fwd.fail_hop = Some(fwd.path.len().saturating_sub(1));
+        return fwd;
+    }
+    fwd.rtt_ms = fwd.rtt_ms.saturating_add(rev.rtt_ms);
+    fwd
+}
+
+pub fn simulate_transport(
+    topo: &Topology,
+    src: DevId,
+    dst: Ipv4Addr,
+    source_iface: Option<&str>,
+    proto: &str,
+    dport: Option<u16>,
+) -> PingResult {
+    let mut r = simulate_transport_inner(topo, src, dst, source_iface, proto, dport, 0, false);
     if !r.success {
         r.fail_reason = r.message.clone();
         r.fail_hop = Some(r.path.len().saturating_sub(1));
@@ -1302,11 +1719,15 @@ pub fn simulate_ping(
     r
 }
 
-fn simulate_ping_inner(
+fn simulate_transport_inner(
     topo: &Topology,
     src_dev: DevId,
     dst_ip: Ipv4Addr,
     src_iface: Option<&str>,
+    proto: &str,
+    dport: Option<u16>,
+    depth: u8,
+    is_reply: bool,
 ) -> PingResult {
     let l2 = L2Map::build(topo);
     let Some(src) = topo.device(src_dev) else {
@@ -1318,9 +1739,14 @@ fn simulate_ping_inner(
         Some((i, n)) => (n.addr, i),
         None => {
             if src.kind.is_end_device() {
-                match src.ports.iter().find_map(|p| p.ip.map(|n| (p.name.clone(), n))) {
+                match src
+                    .ports
+                    .iter()
+                    .find_map(|p| if p.enabled { p.ip.map(|n| (p.name.clone(), n)) } else { None })
+                    .or_else(|| src.l3_ifaces().into_iter().next())
+                {
                     Some((i, n)) => (n.addr, i),
-                    None => return PingResult::fail(format!("{}: IP-адрес не задан", src.name)),
+                    None => return PingResult::fail_at(src_dev, format!("{}: IP-адрес не задан", src.name)),
                 }
             } else {
                 // Выбираем интерфейс, чья сеть содержит адрес назначения, иначе первый с IP.
@@ -1336,7 +1762,7 @@ fn simulate_ping_inner(
                 }
                 match pick {
                     Some((i, n)) => (n.addr, i),
-                    None => return PingResult::fail(format!("{}: нет IP на интерфейсах", src.name)),
+                    None => return PingResult::fail_at(src_dev, format!("{}: нет IP на интерфейсах", src.name)),
                 }
             }
         }
@@ -1355,6 +1781,8 @@ fn simulate_ping_inner(
         nat: Vec::new(),
         fail_hop: None,
         fail_reason: String::new(),
+        nat_outside_ip: None,
+        nat_router: None,
     };
 
     let mut flow_src = sip;
@@ -1424,9 +1852,33 @@ fn simulate_ping_inner(
                 "Ответ от {}: число байт=32 время={} мс TTL={}",
                 dst_ip,
                 result.rtt_ms,
-                128 - result.hops.len() as u32
+                128u32.saturating_sub(result.hops.len() as u32)
             );
             return result;
+        }
+
+        // Транзитная маршрутизация (IP forwarding) разрешена только на маршрутизаторах.
+        if current != src_dev && !dev.kind.supports_routing() {
+            result.message = format!(
+                "{}: маршрутизация транзитного трафика отключена (не маршрутизатор)",
+                dev.name
+            );
+            return result;
+        }
+
+        // СКЗИ / ГОСТ VPN-шлюз автоматически защищает транзитный канал криптографически.
+        if dev.kind == DevKind::CryptoGateway {
+            result.encrypted = true;
+        }
+        // NGFW с активным IPS inline блокирует небезопасные открытые порты (например, Telnet/23).
+        if dev.kind == DevKind::Ngfw && dev.security.ips_enabled && dev.security.ips_inline_block {
+            if proto.eq_ignore_ascii_case("tcp") && dport == Some(23) {
+                result.fail_hop = Some(result.path.len().saturating_sub(1));
+                result.fail_reason =
+                    format!("{}: IPS inline заблокировал небезопасный TCP/23 (Telnet)", dev.name);
+                result.message = result.fail_reason.clone();
+                return result;
+            }
         }
 
         let route = match route_lookup(topo, current, dst_ip) {
@@ -1441,7 +1893,7 @@ fn simulate_ping_inner(
             // Доставка внутри подключённой сети.
             let iface = route.iface.clone().unwrap_or_default();
             let mut iter_nat_note = String::new();
-            if nat_inbound_drop(dev, flow_src, dst_ip, &iface) {
+            if !is_reply && nat_inbound_drop(dev, flow_src, dst_ip, &iface) {
                 result.message = format!(
                     "NAT ({}): входящий пакет {} -> {} отброшен — нет активной сессии трансляции",
                     dev.name, flow_src, dst_ip
@@ -1454,12 +1906,25 @@ fn simulate_ping_inner(
                 }
                 iter_nat_note = desc;
                 flow_src = outside_ip;
+                result.nat_outside_ip = Some(outside_ip);
+                result.nat_router = Some(dev.id);
             }
             if let Some(deny) =
-                find_acl_deny(topo, dev.id, &iface, false, flow_src, dst_ip, "icmp")
+                find_acl_deny(topo, dev.id, &iface, false, flow_src, dst_ip, proto, dport)
             {
                 result.message = deny;
                 return result;
+            }
+            match ipsec_check(topo, dev.id, &iface, flow_src, dst_ip) {
+                Ok(enc) => {
+                    if enc {
+                        result.encrypted = true;
+                    }
+                }
+                Err(e) => {
+                    result.message = e;
+                    return result;
+                }
             }
             let owner = owner_of_ip(topo, dst_ip);
             let Some((oid, oiface)) = owner else {
@@ -1481,7 +1946,7 @@ fn simulate_ping_inner(
             }
             if let Some(od) = topo.device(oid) {
                 if let Some(deny) =
-                    find_acl_deny(topo, oid, &oiface, true, flow_src, dst_ip, "icmp")
+                    find_acl_deny(topo, oid, &oiface, true, flow_src, dst_ip, proto, dport)
                 {
                     result.message = deny;
                     return result;
@@ -1503,7 +1968,7 @@ fn simulate_ping_inner(
                     "Ответ от {}: число байт=32 время={} мс TTL={}",
                     dst_ip,
                     result.rtt_ms,
-                    128 - result.hops.len() as u32
+                    128u32.saturating_sub(result.hops.len() as u32)
                 );
                 return result;
             }
@@ -1533,8 +1998,11 @@ fn simulate_ping_inner(
                             return result;
                         }
                     }
-                    match tunnel_up(topo, dev.id, tun) {
-                        Ok(remote_id) => {
+                    match tunnel_up(topo, dev.id, tun, depth) {
+                        Ok((remote_id, underlay_path, underlay_enc)) => {
+                            if underlay_enc {
+                                result.encrypted = true;
+                            }
                             if let Some(rd) = topo.device(remote_id) {
                                 result.hops.push(HopInfo {
                                     dev: dev.id,
@@ -1542,12 +2010,10 @@ fn simulate_ping_inner(
                                     ip: Some(sip),
                                     note: format!("инкапсуляция GRE -> {}", tun.dest.unwrap_or(Ipv4Addr::UNSPECIFIED)),
                                 });
-                                for id in l2_path(topo, &l2, current, remote_id)
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .skip(1)
-                                {
-                                    result.path.push(*id);
+                                for id in underlay_path.into_iter().skip(1) {
+                                    if result.path.last() != Some(&id) {
+                                        result.path.push(id);
+                                    }
                                 }
                                 current = rd.id;
                                 continue;
@@ -1579,7 +2045,7 @@ fn simulate_ping_inner(
             .or_else(|| dev.local_route(next_hop).map(|(_, i)| i))
             .unwrap_or_default();
         let mut iter_nat_note = String::new();
-        if nat_inbound_drop(dev, flow_src, dst_ip, &egress) {
+        if !is_reply && nat_inbound_drop(dev, flow_src, dst_ip, &egress) {
             result.message = format!(
                 "NAT ({}): входящий пакет {} -> {} отброшен — нет активной сессии трансляции",
                 dev.name, flow_src, dst_ip
@@ -1592,8 +2058,9 @@ fn simulate_ping_inner(
             }
             iter_nat_note = desc;
             flow_src = outside_ip;
+            result.nat_outside_ip = Some(outside_ip);
         }
-        if let Some(deny) = find_acl_deny(topo, dev.id, &egress, false, flow_src, dst_ip, "icmp") {
+        if let Some(deny) = find_acl_deny(topo, dev.id, &egress, false, flow_src, dst_ip, proto, dport) {
             result.message = deny;
             return result;
         }
@@ -1615,7 +2082,7 @@ fn simulate_ping_inner(
             );
             return result;
         };
-        if let Some(deny) = find_acl_deny(topo, next_id, &next_iface, true, flow_src, dst_ip, "icmp") {
+        if let Some(deny) = find_acl_deny(topo, next_id, &next_iface, true, flow_src, dst_ip, proto, dport) {
             result.message = deny;
             return result;
         }
@@ -1799,6 +2266,35 @@ pub fn dns_lookup(topo: &Topology, host: &str) -> Option<Ipv4Addr> {
     None
 }
 
+/// Разрешение имени от конкретного клиента с проверкой настроенного DNS и двусторонней связности UDP 53.
+pub fn dns_lookup_from(topo: &Topology, client: DevId, host: &str) -> Result<Ipv4Addr, String> {
+    let host = host.trim().trim_end_matches('.');
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Ok(ip);
+    }
+    let h = host.to_ascii_lowercase();
+    let Some(dns_ip) = topo.device(client).and_then(|d| d.dns) else {
+        return Err(format!(
+            "На клиенте не настроен DNS-сервер (не удалось разрешить «{host}»)"
+        ));
+    };
+    let net = simulate_transport_bidirectional(topo, client, dns_ip, None, "udp", Some(53));
+    if !net.success {
+        return Err(format!("DNS-сервер {dns_ip} недоступен: {}", net.message));
+    }
+    if let Some(srv) = topo
+        .devices
+        .values()
+        .find(|d| is_service_server(d) && d.server.dns.enabled && server_ip(d) == Some(dns_ip))
+    {
+        for (name, ip) in &srv.server.dns.records {
+            if name.trim_end_matches('.').eq_ignore_ascii_case(&h) {
+                return Ok(*ip);
+            }
+        }
+    }
+    Err(format!("DNS ({dns_ip}): запись «{host}» не найдена"))
+}
 /// Запись DNS для сервера (используется при регистрации IoT).
 pub fn dns_record_for(topo: &Topology, server: DevId) -> Option<(String, Ipv4Addr)> {
     let d = topo.device(server)?;
@@ -1890,8 +2386,19 @@ pub fn dhcp_assign(topo: &mut Topology, client: DevId) -> Result<String, String>
     }
     let ip = ip.ok_or("Пул DHCP исчерпан")?;
 
+    let active_port_idx = topo
+        .device(client)
+        .map(|d| {
+            if d.kind.is_wireless_client() && wireless_peer(topo, client).is_some() {
+                if let Some(wi) = wlan_port_index(d) {
+                    return wi;
+                }
+            }
+            d.ports.iter().position(|p| p.enabled).unwrap_or(0)
+        })
+        .unwrap_or(0);
     if let Some(d) = topo.device_mut(client) {
-        if let Some(p) = d.ports.first_mut() {
+        if let Some(p) = d.ports.get_mut(active_port_idx) {
             p.ip = Some(Ipv4Net::new(ip, pool.network.prefix));
             d.gateway = Some(pool.gateway.unwrap_or(sip));
             d.dns = Some(pool.dns.unwrap_or(sip));
@@ -1927,8 +2434,244 @@ pub fn iot_devices_of(topo: &Topology, server: DevId) -> Vec<DevId> {
         .collect()
 }
 
+/// Вычисляет фактический уровень криптозащиты IoT-устройства исходя из
+/// подключённого СКЗИ (CryptoGateway), настроенного IPsec на оборудовании или Wi-Fi WPA2/WPA3.
+pub fn effective_iot_crypto(topo: &Topology, dev: DevId) -> (crate::model::IotCryptoMode, String) {
+    use crate::model::IotCryptoMode;
+    let Some(d) = topo.device(dev) else {
+        return (IotCryptoMode::None, "Устройство не найдено".into());
+    };
+    let mut path_devs: Vec<DevId> = Vec::new();
+    // 1. Прямые физические соседи по активным линкам
+    for l in &topo.links {
+        let other = if l.a.dev == dev {
+            Some(l.b.dev)
+        } else if l.b.dev == dev {
+            Some(l.a.dev)
+        } else {
+            None
+        };
+        if let Some(nb) = other {
+            if !path_devs.contains(&nb) {
+                path_devs.push(nb);
+            }
+        }
+    }
+    // 2. Маршрут до IoT-сервера (если задан или есть в топологии)
+    let srv_id = d.iot.server.or_else(|| {
+        topo.devices
+            .values()
+            .find(|x| is_service_server(x) && x.server.iot.enabled)
+            .map(|x| x.id)
+    });
+    let mut ipsec_encrypted = false;
+    if let Some(sid) = srv_id {
+        if let Some(sip) = topo.device(sid).and_then(server_ip) {
+            let ping = simulate_ping(topo, dev, sip, None);
+            if ping.encrypted {
+                ipsec_encrypted = true;
+            }
+            for id in display_path(topo, &ping, sip) {
+                if id != dev && !path_devs.contains(&id) {
+                    path_devs.push(id);
+                }
+            }
+        }
+    }
+
+    // Приоритет 1: Подключённый СКЗИ / ГОСТ VPN-шлюз (CryptoGateway)
+    for &id in &path_devs {
+        if let Some(n) = topo.device(id) {
+            if n.kind == DevKind::CryptoGateway {
+                let mode = match n.security.gost_cipher.as_str() {
+                    "Магма" => IotCryptoMode::GostMagma,
+                    "ГОСТ TLS" => IotCryptoMode::GostTls,
+                    _ => IotCryptoMode::GostKuznechik,
+                };
+                return (
+                    mode,
+                    format!(
+                        "СКЗИ {} (класс {}, ГОСТ «{}»)",
+                        n.name, n.security.gost_class, n.security.gost_cipher
+                    ),
+                );
+            }
+        }
+    }
+
+    // Приоритет 2: IPsec на маршрутизаторе по пути или на прямом шлюзе
+    if ipsec_encrypted {
+        return (
+            IotCryptoMode::Tls13,
+            "IPsec / ESP-туннель на маршрутизаторе".into(),
+        );
+    }
+    for &id in &path_devs {
+        if let Some(n) = topo.device(id) {
+            if n.ipsec.maps.iter().any(|m| m.enabled) {
+                return (
+                    IotCryptoMode::Tls13,
+                    format!("IPsec Crypto Map на {}", n.name),
+                );
+            }
+        }
+    }
+
+    // Приоритет 3: Защищённый Wi-Fi (WPA3 / WPA2) на подключённой точке доступа / HomeGateway
+    if let Some(peer) = wireless_peer(topo, dev) {
+        if let Some(ap) = topo.device(peer.ap) {
+            let sec = ap.wireless.security.to_ascii_lowercase();
+            if sec == "wpa3" || sec == "wpa2" {
+                return (
+                    IotCryptoMode::Tls13,
+                    format!("Wi-Fi {} ({})", sec.to_uppercase(), ap.name),
+                );
+            }
+        }
+    }
+    // Если устройство само HomeGateway с включённым Wi-Fi WPA2/WPA3
+    if d.kind.is_iot_gateway() && d.wireless.enabled {
+        let sec = d.wireless.security.to_ascii_lowercase();
+        if sec == "wpa3" || sec == "wpa2" {
+            return (
+                IotCryptoMode::Tls13,
+                format!("Wi-Fi {} ({})", sec.to_uppercase(), d.name),
+            );
+        }
+    }
+
+    // Приоритет 4: Проверка наличия NGFW/IPS или L2-защиты (периметр есть, шифрования нет)
+    let has_ngfw = path_devs.iter().any(|&id| {
+        topo.device(id)
+            .map(|n| matches!(n.kind, DevKind::Ngfw | DevKind::IdsIps) && n.security.ips_enabled)
+            .unwrap_or(false)
+    });
+    if has_ngfw {
+        return (
+            IotCryptoMode::None,
+            "Периметр защищён NGFW/IPS, но СКЗИ/шифрование канала не подключено".into(),
+        );
+    }
+
+    (
+        IotCryptoMode::None,
+        "Открытый канал — подключите СКЗИ (ГОСТ-шлюз), настройте IPsec или Wi-Fi WPA2/WPA3".into(),
+    )
+}
+
+/// Вычисляет фактическую криптозащиту IoT-сервера/шлюза исходя из подключённого СКЗИ и защиты оборудования.
+pub fn effective_iot_server_crypto(topo: &Topology, srv: DevId) -> (crate::model::IotCryptoMode, String) {
+    use crate::model::IotCryptoMode;
+    let Some(s) = topo.device(srv) else {
+        return (IotCryptoMode::None, "Сервер не найден".into());
+    };
+    // Проверяем прямое подключение к СКЗИ или маршрутизатору с IPsec
+    for l in &topo.links {
+        let nb = if l.a.dev == srv {
+            Some(l.b.dev)
+        } else if l.b.dev == srv {
+            Some(l.a.dev)
+        } else {
+            None
+        };
+        if let Some(nb_id) = nb {
+            if let Some(n) = topo.device(nb_id) {
+                if n.kind == DevKind::CryptoGateway {
+                    let mode = match n.security.gost_cipher.as_str() {
+                        "Магма" => IotCryptoMode::GostMagma,
+                        "ГОСТ TLS" => IotCryptoMode::GostTls,
+                        _ => IotCryptoMode::GostKuznechik,
+                    };
+                    return (
+                        mode,
+                        format!(
+                            "СКЗИ {} (класс {}, ГОСТ «{}»)",
+                            n.name, n.security.gost_class, n.security.gost_cipher
+                        ),
+                    );
+                }
+                if n.ipsec.maps.iter().any(|m| m.enabled) {
+                    return (
+                        IotCryptoMode::Tls13,
+                        format!("IPsec Crypto Map на {}", n.name),
+                    );
+                }
+            }
+        }
+    }
+    // Проверяем, защищён ли путь до любого зарегистрированного IoT-устройства через СКЗИ
+    for iot_id in iot_devices_of(topo, srv) {
+        let (cm, src) = effective_iot_crypto(topo, iot_id);
+        if cm.is_encrypted() {
+            return (cm, src);
+        }
+    }
+    if s.kind.is_iot_gateway() && s.wireless.enabled {
+        let sec = s.wireless.security.to_ascii_lowercase();
+        if sec == "wpa3" || sec == "wpa2" {
+            return (
+                IotCryptoMode::Tls13,
+                format!("Wi-Fi {} ({})", sec.to_uppercase(), s.name),
+            );
+        }
+    }
+    (
+        IotCryptoMode::None,
+        "Открытый канал — подключите СКЗИ (ГОСТ-шлюз), IPsec или Wi-Fi WPA2/WPA3".into(),
+    )
+}
+
+/// Записывает событие аудита доступа к IoT на само устройство и на IoT-сервер.
+pub fn log_iot_access(
+    topo: &mut Topology,
+    dev: DevId,
+    server: Option<DevId>,
+    actor: Option<DevId>,
+    action: &str,
+    crypto: crate::model::IotCryptoMode,
+    allowed: bool,
+    reason: impl Into<String>,
+) {
+    topo.security_tick = topo.security_tick.saturating_add(1);
+    let tick = topo.security_tick;
+    let (actor_name, actor_ip, actor_mac) = actor
+        .and_then(|aid| topo.device(aid))
+        .map(|a| {
+            let ip = a.l3_ifaces().first().map(|(_, n)| n.addr);
+            let mac = a.ports.first().map(|p| p.mac.clone()).unwrap_or_default();
+            (a.name.clone(), ip, mac)
+        })
+        .unwrap_or_else(|| ("Локальный оператор".to_string(), None, "—".to_string()));
+    let ev = crate::model::IotAccessEvent {
+        tick,
+        actor_dev: actor,
+        actor_name,
+        actor_ip,
+        actor_mac,
+        action: action.to_string(),
+        protocol: crypto.protocol_label().to_string(),
+        crypto_used: crypto.title_ru().to_string(),
+        allowed,
+        reason: reason.into(),
+    };
+    if let Some(d) = topo.device_mut(dev) {
+        d.iot.access_log.push(ev.clone());
+        if d.iot.access_log.len() > 200 {
+            d.iot.access_log.remove(0);
+        }
+    }
+    if let Some(sid) = server {
+        if let Some(s) = topo.device_mut(sid) {
+            s.server.iot.access_log.push(ev);
+            if s.server.iot.access_log.len() > 300 {
+                s.server.iot.access_log.remove(0);
+            }
+        }
+    }
+}
+
 /// Регистрация IoT-устройства на сервере/шлюзе.
-/// Требуется DNS-запись имени сервера и IP-связность.
+/// Требуется DNS-запись имени сервера и IP-связность; уровень СКЗИ вычисляется из подключённого оборудования.
 pub fn iot_register(topo: &mut Topology, dev: DevId, server: DevId) -> Result<(), String> {
     let (is_iot, has_ip) = match topo.device(dev) {
         Some(d) => (d.kind.is_iot(), !d.l3_ifaces().is_empty()),
@@ -1952,21 +2695,46 @@ pub fn iot_register(topo: &mut Topology, dev: DevId, server: DevId) -> Result<()
     if !srv_iot {
         return Err("На сервере не включён IoT-сервис".to_string());
     }
-    let dns_ok = dns_lookup(topo, &sname) == Some(sip) || dns_record_for(topo, server).is_some();
+    let (eff_dev_crypto, eff_dev_src) = effective_iot_crypto(topo, dev);
+    let (eff_srv_crypto, _) = effective_iot_server_crypto(topo, server);
+    if eff_srv_crypto.is_gost() && !eff_dev_crypto.is_gost() {
+        let msg = format!(
+            "Отказ СКЗИ: IoT-сервер защищён ({}), но канал от устройства не проходит через СКЗИ ГОСТ",
+            eff_srv_crypto.title_ru()
+        );
+        log_iot_access(topo, dev, Some(server), Some(dev), "Unauthorized", eff_dev_crypto, false, &msg);
+        return Err(msg);
+    }
+    let dns_ok = dns_lookup_from(topo, dev, &sname).ok() == Some(sip)
+        || dns_record_for(topo, server)
+            .and_then(|(name, _)| dns_lookup_from(topo, dev, &name).ok())
+            == Some(sip);
     if !dns_ok {
         return Err(format!(
-            "DNS: добавьте запись «{sname} → {sip}» на DNS-сервере и включите DNS"
+            "DNS: настройте DNS-сервер на IoT-устройстве и добавьте запись «{sname} → {sip}»"
         ));
     }
     if !has_ip {
         return Err("Сначала настройте IP-адрес устройства (статически или по DHCP)".to_string());
     }
-    if !simulate_ping(topo, dev, sip, None).success {
+    let ping_res = simulate_ping(topo, dev, sip, None);
+    if !ping_res.success {
         return Err("Нет связности с сервером — проверьте адресацию и VLAN".to_string());
     }
+    crate::security::record_flow(
+        topo,
+        dev,
+        server,
+        eff_dev_crypto.protocol_label(),
+        Some(if eff_dev_crypto.is_encrypted() { 8883 } else { 1883 }),
+        if eff_dev_crypto.is_encrypted() { "Encrypt" } else { "Permit" },
+        &ping_res.path,
+        96,
+    );
     if let Some(d) = topo.device_mut(dev) {
         d.iot.server = Some(server);
         d.iot.registered = true;
+        d.iot.crypto_mode = eff_dev_crypto;
         if d.iot.thing.is_empty() {
             d.iot.thing = d.kind.title_ru().to_string();
         }
@@ -1974,11 +2742,24 @@ pub fn iot_register(topo: &mut Topology, dev: DevId, server: DevId) -> Result<()
             d.iot.state = "off".to_string();
         }
     }
+    if let Some(s) = topo.device_mut(server) {
+        s.server.iot.crypto_mode = eff_srv_crypto;
+    }
+    log_iot_access(
+        topo,
+        dev,
+        Some(server),
+        Some(dev),
+        "Register",
+        eff_dev_crypto,
+        true,
+        format!("Успешная регистрация на {sname} ({eff_dev_src})"),
+    );
     Ok(())
 }
 
-/// Управление IoT-устройством через браузер (Remote Control API).
-pub fn iot_toggle(topo: &mut Topology, dev: DevId) -> Result<String, String> {
+/// Управление IoT-устройством (Remote Control API) с фиксацией актора и авто-расчётом СКЗИ.
+pub fn iot_toggle_by(topo: &mut Topology, dev: DevId, actor: Option<DevId>) -> Result<String, String> {
     let (server, remote_ok, old_state, name) = match topo.device(dev) {
         Some(d) => (
             d.iot.server,
@@ -1998,24 +2779,109 @@ pub fn iot_toggle(topo: &mut Topology, dev: DevId) -> Result<String, String> {
     if !iot_on {
         return Err("IoT-сервис на сервере выключен".to_string());
     }
-    if !api_on || !remote_ok {
-        return Err(
-            "Remote Control API ограничен (CPT 9.0.0): включите API на сервере и Remote Control у вещи"
-                .to_string(),
+    let (eff_dev_crypto, _) = effective_iot_crypto(topo, dev);
+    let (eff_srv_crypto, _) = effective_iot_server_crypto(topo, server);
+    if eff_srv_crypto.is_gost() && !eff_dev_crypto.is_gost() {
+        let msg = format!(
+            "Отказ СКЗИ: сервер защищён ({}), но канал к устройству не защищён СКЗИ ГОСТ",
+            eff_srv_crypto.title_ru()
         );
+        log_iot_access(topo, dev, Some(server), actor, "Unauthorized", eff_dev_crypto, false, &msg);
+        return Err(msg);
+    }
+    if !api_on || !remote_ok {
+        let msg = "Remote Control API ограничен: включите API на сервере и Remote Control у вещи";
+        log_iot_access(topo, dev, Some(server), actor, "Unauthorized", eff_dev_crypto, false, msg);
+        return Err(msg.to_string());
     }
     let new_state = if old_state == "on" { "off" } else { "on" };
     if let Some(d) = topo.device_mut(dev) {
         d.iot.state = new_state.to_string();
+        d.iot.crypto_mode = eff_dev_crypto;
     }
+    if let Some(aid) = actor {
+        let path = topo
+            .device(dev)
+            .and_then(|d| d.l3_ifaces().first().map(|(_, n)| n.addr))
+            .map(|ip| simulate_ping(topo, aid, ip, None).path)
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| vec![aid, dev]);
+        crate::security::record_flow(
+            topo,
+            aid,
+            dev,
+            eff_dev_crypto.protocol_label(),
+            Some(if eff_dev_crypto.is_encrypted() { 8883 } else { 1883 }),
+            if eff_dev_crypto.is_encrypted() { "Encrypt" } else { "Permit" },
+            &path,
+            64,
+        );
+    }
+    log_iot_access(
+        topo,
+        dev,
+        Some(server),
+        actor,
+        "Toggle",
+        eff_dev_crypto,
+        true,
+        format!("{name}: {old_state} → {new_state}"),
+    );
     Ok(format!("{name} → {new_state}"))
 }
 
+/// Управление IoT-устройством (обёртка без явного актора).
+pub fn iot_toggle(topo: &mut Topology, dev: DevId) -> Result<String, String> {
+    iot_toggle_by(topo, dev, None)
+}
+
+/// Чтение состояния датчика с фиксацией актора и авто-расчётом СКЗИ в журнале аудита.
+pub fn iot_read_by(topo: &mut Topology, dev: DevId, actor: Option<DevId>) -> Result<String, String> {
+    let res = iot_read(topo, dev);
+    let (eff_crypto, _) = effective_iot_crypto(topo, dev);
+    if let Some(srv) = topo.device(dev).and_then(|d| d.iot.server) {
+        if let Some(d) = topo.device_mut(dev) {
+            d.iot.crypto_mode = eff_crypto;
+        }
+        match &res {
+            Ok(val) => {
+                if let Some(aid) = actor {
+                    let path = topo
+                        .device(dev)
+                        .and_then(|d| d.l3_ifaces().first().map(|(_, n)| n.addr))
+                        .map(|ip| simulate_ping(topo, aid, ip, None).path)
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| vec![aid, dev]);
+                    crate::security::record_flow(
+                        topo,
+                        aid,
+                        dev,
+                        eff_crypto.protocol_label(),
+                        Some(if eff_crypto.is_encrypted() { 8883 } else { 1883 }),
+                        if eff_crypto.is_encrypted() { "Encrypt" } else { "Permit" },
+                        &path,
+                        48,
+                    );
+                }
+                log_iot_access(topo, dev, Some(srv), actor, "Read", eff_crypto, true, val.clone());
+            }
+            Err(err) => {
+                log_iot_access(topo, dev, Some(srv), actor, "Unauthorized", eff_crypto, false, err.clone());
+            }
+        }
+    }
+    res
+}
+
 /// Чтение состояния датчика (без Remote API).
+/// Если IoT-устройство выключено (`off`), оно не откликается на опрос мониторинга.
 pub fn iot_read(topo: &Topology, dev: DevId) -> Result<String, String> {
     let d = topo.device(dev).ok_or("устройство не найдено")?;
     if !d.iot.registered {
         return Err("Устройство не зарегистрировано на IoT-сервере".to_string());
+    }
+    if d.iot.state.eq_ignore_ascii_case("off") {
+        return Err(format!("{}: устройство выключено (off) — нет отклика", d.name));
     }
     let v = match d.kind {
         DevKind::IotCamera => "поток: 1280x720, online",
@@ -2043,9 +2909,8 @@ pub fn http_get(topo: &Topology, client: DevId, url: &str) -> Result<HttpPage, S
     if host.is_empty() {
         return Err("Введите адрес: http://<сервер>/".to_string());
     }
-    let ip = dns_lookup(topo, host).ok_or_else(|| {
-        format!("Не удалось разрешить имя «{host}» — проверьте DNS-запись")
-    })?;
+    let is_https = raw.starts_with("https://");
+    let ip = dns_lookup_from(topo, client, host)?;
     let srv = topo
         .devices
         .values()
@@ -2054,11 +2919,12 @@ pub fn http_get(topo: &Topology, client: DevId, url: &str) -> Result<HttpPage, S
     if !srv.server.http.enabled {
         return Err(format!("На {} выключен HTTP-сервис", srv.name));
     }
-    let c = topo.device(client).ok_or("клиент не найден")?;
-    if route_lookup(topo, client, ip).is_none() {
-        return Err(format!("Нет маршрута до {ip}"));
+    let _c = topo.device(client).ok_or("клиент не найден")?;
+    let port = if is_https { 443 } else { 80 };
+    let net = simulate_transport_bidirectional(topo, client, ip, None, "tcp", Some(port));
+    if !net.success {
+        return Err(format!("HTTP {ip}:{port} недоступен: {}", net.message));
     }
-    let _ = c;
     let path_norm = path.trim_start_matches('/');
     if (path_norm == "iot" || path_norm == "iot.html") && srv.server.iot.enabled {
         let mut body = String::new();
@@ -2121,6 +2987,32 @@ pub fn send_email(
         .find(|d| d.server.email.enabled)
         .map(|d| d.id)
         .ok_or("В топологии нет сервера с включённым Email")?;
+    let sip = topo
+        .device(srv)
+        .and_then(server_ip)
+        .ok_or("У почтового сервера не настроен IP-адрес")?;
+    let net = simulate_transport_bidirectional(topo, from, sip, None, "tcp", Some(25));
+    crate::security::record_flow(
+        topo,
+        from,
+        srv,
+        "SMTP",
+        Some(25),
+        if !net.success {
+            "Deny"
+        } else if net.encrypted {
+            "Encrypt"
+        } else if !net.nat.is_empty() {
+            "NAT"
+        } else {
+            "Permit"
+        },
+        &net.path,
+        256,
+    );
+    if !net.success {
+        return Err(format!("Почтовый сервер {sip}:25 недоступен: {}", net.message));
+    }
     let srv_name = topo.device(srv).map(|d| d.name.clone()).unwrap_or_default();
     let domain = topo
         .device(srv)
@@ -2355,6 +3247,7 @@ mod tests {
     #[test]
     fn email_between_pc_and_iot() {
         let (mut t, _srv, _sw, pc, cam) = service_lab();
+        dhcp_assign(&mut t, pc).expect("pc dhcp");
         send_email(&mut t, pc, "cam@nts.local", "Test", "Hello").expect("send");
         let inbox = device_mail(&t, cam);
         assert_eq!(inbox.len(), 1);
@@ -2772,6 +3665,7 @@ mod tests {
                 psk: "secret".into(),
                 enabled: true,
             });
+            d.ports[0].crypto_map = Some("CM".into());
         }
         {
             let d = t.device_mut(pc).unwrap();
@@ -2782,6 +3676,106 @@ mod tests {
         assert!(r.success, "{}", r.message);
         assert!(r.encrypted, "трафик должен быть зашифрован IPsec");
         assert!(r.path.contains(&r2));
+    }
+
+    #[test]
+    fn audit_p0_bidirectional_ping_shutdown_and_acl_implicit_deny() {
+        // 1. Односторонний маршрут (без обратного маршрута на R2) -> ping ДОЛЖЕН падать на Echo Reply.
+        let mut t = Topology::empty();
+        let pc1 = t.add_device(DevKind::Pc, (0.0, 0.0));
+        let r1 = t.add_device(DevKind::Esr100, (150.0, 0.0));
+        let r2 = t.add_device(DevKind::Esr100, (300.0, 0.0));
+        let pc2 = t.add_device(DevKind::Pc, (450.0, 0.0));
+        let _ = t.connect(Endpoint { dev: pc1, port: 0 }, Endpoint { dev: r1, port: 0 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: r1, port: 1 }, Endpoint { dev: r2, port: 0 }, CableType::Crossover);
+        let _ = t.connect(Endpoint { dev: r2, port: 1 }, Endpoint { dev: pc2, port: 0 }, CableType::Straight);
+        t.device_mut(pc1).unwrap().ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24));
+        t.device_mut(pc1).unwrap().gateway = Some(Ipv4Addr::new(192, 168, 1, 1));
+        t.device_mut(r1).unwrap().ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 1), 24));
+        t.device_mut(r1).unwrap().ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 1), 30));
+        t.device_mut(r1).unwrap().routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 2, 0), 24),
+            Some(Ipv4Addr::new(10, 0, 0, 2)),
+            None,
+        ));
+        t.device_mut(r2).unwrap().ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 2), 30));
+        t.device_mut(r2).unwrap().ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 2, 1), 24));
+        t.device_mut(pc2).unwrap().ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 2, 10), 24));
+        t.device_mut(pc2).unwrap().gateway = Some(Ipv4Addr::new(192, 168, 2, 1));
+
+        let asym = simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 2, 10), None);
+        assert!(!asym.success, "без обратного маршрута на R2 ping должен падать");
+        assert!(asym.message.contains("Обратный маршрут"), "{}", asym.message);
+
+        // Добавляем обратный маршрут -> ping проходит!
+        t.device_mut(r2).unwrap().routes.push(Route::static_route(
+            Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 0), 24),
+            Some(Ipv4Addr::new(10, 0, 0, 1)),
+            None,
+        ));
+        assert!(simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 2, 10), None).success);
+
+        // 2. Shutdown-интерфейс не отвечает на ping.
+        t.device_mut(r2).unwrap().ports[1].enabled = false;
+        assert!(!simulate_ping(&t, pc1, Ipv4Addr::new(192, 168, 2, 1), None).success);
+        t.device_mut(r2).unwrap().ports[1].enabled = true;
+
+        // 3. ACL Implicit Deny & строгая проверка dst_port (eq 80 не должен срабатывать на dport=None).
+        let mut acl = Acl::new("STRICT", AclKind::Extended);
+        acl.rules.push(AclRule {
+            action: AclAction::Permit,
+            proto: "tcp".into(),
+            src: None,
+            dst: None,
+            dst_port: Some(80),
+        });
+        assert!(acl.permits("tcp", Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2), Some(80)));
+        assert!(!acl.permits("tcp", Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2), None));
+        assert!(!acl.permits("icmp", Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(2, 2, 2, 2), None));
+    }
+
+    #[test]
+    fn audit_p0_ospf_over_switch_area_check_and_stp_loop() {
+        // 1. OSPF через L2-коммутатор работает при совпадении area и не работает при разных area.
+        let mut t = Topology::empty();
+        let r1 = t.add_device(DevKind::Esr100, (0.0, 0.0));
+        let sw = t.add_device(DevKind::Mes2408, (150.0, 0.0));
+        let r2 = t.add_device(DevKind::Esr100, (300.0, 0.0));
+        let _ = t.connect(Endpoint { dev: r1, port: 0 }, Endpoint { dev: sw, port: 0 }, CableType::Straight);
+        let _ = t.connect(Endpoint { dev: sw, port: 1 }, Endpoint { dev: r2, port: 0 }, CableType::Straight);
+        {
+            let d = t.device_mut(r1).unwrap();
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 1), 24));
+            d.ports[0].ospf_area = Some(0);
+            d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 10, 1), 24));
+            d.ospf.enabled = true;
+        }
+        {
+            let d = t.device_mut(r2).unwrap();
+            d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 2), 24));
+            d.ports[0].ospf_area = Some(1); // другая area!
+            d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 1), 24));
+            d.ospf.enabled = true;
+        }
+        assert!(ospf_routes(&t, r1).is_empty(), "разные OSPF area не должны образовывать соседство");
+        t.device_mut(r2).unwrap().ports[0].ospf_area = Some(0);
+        let routes = ospf_routes(&t, r1);
+        assert!(
+            routes.iter().any(|r| r.dest == Ipv4Net::new(Ipv4Addr::new(192, 168, 20, 0), 24)),
+            "OSPF через L2-коммутатор должен выучить сеть 192.168.20.0/24: {routes:?}"
+        );
+
+        // 2. STP: кольцо из 3 коммутаторов — одна избыточная связь должна быть заблокирована.
+        let mut stp_t = Topology::empty();
+        let s1 = stp_t.add_device(DevKind::Mes2408, (0.0, 0.0));
+        let s2 = stp_t.add_device(DevKind::Mes2408, (200.0, 0.0));
+        let s3 = stp_t.add_device(DevKind::Mes2408, (100.0, 150.0));
+        stp_t.device_mut(s1).unwrap().stp.priority = 4096; // Root Bridge
+        let _ = stp_t.connect(Endpoint { dev: s1, port: 0 }, Endpoint { dev: s2, port: 0 }, CableType::Straight);
+        let _ = stp_t.connect(Endpoint { dev: s1, port: 1 }, Endpoint { dev: s3, port: 0 }, CableType::Straight);
+        let _ = stp_t.connect(Endpoint { dev: s2, port: 1 }, Endpoint { dev: s3, port: 1 }, CableType::Straight);
+        let blocked = stp_blocked_links(&stp_t);
+        assert_eq!(blocked.len(), 1, "в треугольнике коммутаторов STP должен заблокировать ровно 1 петлевую связь");
     }
 
     #[test]
@@ -2923,6 +3917,200 @@ mod tests {
         let r = simulate_ping(&t, r1, Ipv4Addr::new(10, 9, 9, 1), None);
         assert!(!r.success);
         assert!(r.message.contains("ACL"), "{}", r.message);
+    }
+
+    #[test]
+    fn audit_p0_iteration2_nat_denat_bidirectional_stp_svi_and_strict_services() {
+        use crate::model::{Acl, AclAction, AclKind, AclRule, DevKind, PortMedia, PortMode, Vlan};
+
+        // 1. 2-этапный обратный путь NAT: если внутренний ACL на NAT-роутере блокирует
+        //    de-NAT ответ в LAN, ping должен завершиться ошибкой.
+        {
+            let mut t = Topology::empty();
+            let pc = t.add_device(DevKind::Pc, (0.0, 0.0));
+            let nat = t.add_device(DevKind::Esr100, (200.0, 0.0));
+            let srv = t.add_device(DevKind::Server, (400.0, 0.0));
+            t.connect(Endpoint { dev: pc, port: 0 }, Endpoint { dev: nat, port: 0 }, CableType::Straight).unwrap();
+            t.connect(Endpoint { dev: nat, port: 1 }, Endpoint { dev: srv, port: 0 }, CableType::Straight).unwrap();
+            {
+                let d = t.device_mut(pc).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24));
+                d.gateway = Some(Ipv4Addr::new(192, 168, 1, 1));
+            }
+            {
+                let d = t.device_mut(nat).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 1), 24));
+                d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(203, 0, 113, 2), 24));
+                d.nat.enabled = true;
+                d.nat.inside = d.ports[0].name.clone();
+                d.nat.outside = d.ports[1].name.clone();
+            }
+            {
+                let d = t.device_mut(srv).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(203, 0, 113, 10), 24));
+                d.gateway = Some(Ipv4Addr::new(203, 0, 113, 2));
+            }
+            let ok = simulate_ping(&t, pc, Ipv4Addr::new(203, 0, 113, 10), None);
+            assert!(ok.success, "NAT ping должен проходить без ACL: {}", ok.message);
+
+            // Вешаем outbound ACL на внутренний LAN-порт NAT-роутера, блокирующий ICMP в LAN
+            {
+                let d = t.device_mut(nat).unwrap();
+                let mut acl = Acl::new("BLOCK_LAN_ICMP", AclKind::Extended);
+                acl.rules.push(AclRule {
+                    action: AclAction::Deny,
+                    proto: "icmp".into(),
+                    src: None,
+                    dst: None,
+                    dst_port: None,
+                });
+                d.acls.push(acl);
+                d.ports[0].acl_out = Some("BLOCK_LAN_ICMP".into());
+            }
+            let blocked = simulate_ping(&t, pc, Ipv4Addr::new(203, 0, 113, 10), None);
+            assert!(
+                !blocked.success,
+                "de-NAT ответ должен блокироваться внутренним ACL: {}",
+                blocked.message
+            );
+        }
+
+        // 2. Двусторонний simulate_transport: HTTP GET должен падать, если у сервера нет обратного маршрута.
+        {
+            let mut t = Topology::empty();
+            let pc = t.add_device(DevKind::Pc, (0.0, 0.0));
+            let r1 = t.add_device(DevKind::Esr100, (200.0, 0.0));
+            let srv = t.add_device(DevKind::Server, (400.0, 0.0));
+            t.connect(Endpoint { dev: pc, port: 0 }, Endpoint { dev: r1, port: 0 }, CableType::Straight).unwrap();
+            t.connect(Endpoint { dev: r1, port: 1 }, Endpoint { dev: srv, port: 0 }, CableType::Straight).unwrap();
+            {
+                let d = t.device_mut(pc).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 1, 0, 10), 24));
+                d.gateway = Some(Ipv4Addr::new(10, 1, 0, 1));
+            }
+            {
+                let d = t.device_mut(r1).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 1, 0, 1), 24));
+                d.ports[1].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 2, 0, 1), 24));
+            }
+            {
+                let d = t.device_mut(srv).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 2, 0, 10), 24));
+                d.gateway = None; // Нет обратного маршрута до 10.1.0.0/24
+                d.server.http.enabled = true;
+            }
+            let res = http_get(&t, pc, "http://10.2.0.10/");
+            assert!(res.is_err(), "HTTP должен падать без обратного маршрута с сервера");
+
+            t.device_mut(srv).unwrap().gateway = Some(Ipv4Addr::new(10, 2, 0, 1));
+            let res_ok = http_get(&t, pc, "http://10.2.0.10/");
+            assert!(
+                res_ok.is_ok(),
+                "HTTP должен работать при наличии обратного маршрута: {:?}",
+                res_ok
+            );
+        }
+
+        // 3. STP: учёт стоимости портов (Fiber=4 < Copper=19), фильтрация несовместимых VLAN и show_stp BLK.
+        {
+            let mut t = Topology::empty();
+            let sw1 = t.add_device(DevKind::Mes2408, (0.0, 0.0));
+            let sw2 = t.add_device(DevKind::Mes2408, (200.0, 0.0));
+            let sw3 = t.add_device(DevKind::Mes2408, (100.0, 150.0));
+            t.device_mut(sw1).unwrap().stp.priority = 4096; // Root
+            t.device_mut(sw2).unwrap().stp.priority = 32768;
+            t.device_mut(sw3).unwrap().stp.priority = 32768;
+            // sw1 --Fiber(cost 4)-- sw2, sw1 --Copper(cost 19)-- sw3, sw2 --Fiber(cost 4)-- sw3
+            // Путь sw1->sw2->sw3 стоит 4+4=8 < 19, поэтому линк sw1--sw3 (медь) должен быть заблокирован!
+            t.device_mut(sw1).unwrap().ports[0].media = PortMedia::Fiber;
+            t.device_mut(sw2).unwrap().ports[0].media = PortMedia::Fiber;
+            t.device_mut(sw2).unwrap().ports[1].media = PortMedia::Fiber;
+            t.device_mut(sw3).unwrap().ports[1].media = PortMedia::Fiber;
+            let l_fiber_12 = t.connect(Endpoint { dev: sw1, port: 0 }, Endpoint { dev: sw2, port: 0 }, CableType::Fiber).unwrap();
+            let l_fiber_23 = t.connect(Endpoint { dev: sw2, port: 1 }, Endpoint { dev: sw3, port: 1 }, CableType::Fiber).unwrap();
+            let l_copper_13 = t.connect(Endpoint { dev: sw1, port: 1 }, Endpoint { dev: sw3, port: 0 }, CableType::Crossover).unwrap();
+            // Несовместимый линк Access(10) <-> Access(20) между sw1 и sw2 не должен попадать в STP-дерево
+            t.device_mut(sw1).unwrap().ports[2].mode = PortMode::Access(10);
+            t.device_mut(sw2).unwrap().ports[2].mode = PortMode::Access(20);
+            let l_mismatch = t.connect(Endpoint { dev: sw1, port: 2 }, Endpoint { dev: sw2, port: 2 }, CableType::Crossover).unwrap();
+
+            let blocked = stp_blocked_links(&t);
+            assert!(blocked.contains(&l_copper_13), "Дорогой медный линк sw1-sw3 должен быть заблокирован");
+            assert!(!blocked.contains(&l_fiber_12));
+            assert!(!blocked.contains(&l_fiber_23));
+            assert!(!blocked.contains(&l_mismatch), "Несовместимый по VLAN линк не должен участвовать в STP");
+
+            let out = crate::cli::show_stp(&t, sw3);
+            assert!(out.contains("BLK"), "show_stp должен отображать BLK: {out}");
+            assert!(out.contains("4096"), "show_stp должен отображать приоритет Root Bridge: {out}");
+        }
+
+        // 4. OSPF через SVI (interface vlan 10) между L3-коммутатором и маршрутизатором.
+        {
+            let mut t = Topology::empty();
+            let sw = t.add_device(DevKind::Mes2408, (0.0, 0.0));
+            let r1 = t.add_device(DevKind::Esr100, (250.0, 0.0));
+            t.connect(Endpoint { dev: sw, port: 0 }, Endpoint { dev: r1, port: 0 }, CableType::Straight).unwrap();
+            {
+                let d = t.device_mut(sw).unwrap();
+                d.ports[0].mode = PortMode::Access(10);
+                let mut v10 = Vlan::new(10);
+                v10.ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 0, 1), 24));
+                d.vlans.insert(10, v10);
+                let mut v20 = Vlan::new(20);
+                v20.ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 20, 0, 1), 24));
+                d.vlans.insert(20, v20);
+                d.ospf.enabled = true;
+                d.ospf.networks.push((Ipv4Net::new(Ipv4Addr::new(10, 10, 0, 0), 24), 0));
+                d.ospf.networks.push((Ipv4Net::new(Ipv4Addr::new(10, 20, 0, 0), 24), 0));
+            }
+            {
+                let d = t.device_mut(r1).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 10, 0, 2), 24));
+                d.ports[0].ospf_area = Some(0);
+                d.ospf.enabled = true;
+            }
+            let routes = ospf_routes(&t, r1);
+            assert!(
+                routes.iter().any(|rt| rt.dest == Ipv4Net::new(Ipv4Addr::new(10, 20, 0, 0), 24)),
+                "R1 должен выучить сеть 10.20.0.0/24 от L3-коммутатора по OSPF через SVI"
+            );
+        }
+
+        // 5. Строгий DNS (отказ при d.dns == None) и строгий send_email (отказ без IP у почтового сервера).
+        {
+            let mut t = Topology::empty();
+            let pc = t.add_device(DevKind::Pc, (0.0, 0.0));
+            let srv = t.add_device(DevKind::Server, (200.0, 0.0));
+            t.connect(Endpoint { dev: pc, port: 0 }, Endpoint { dev: srv, port: 0 }, CableType::Straight).unwrap();
+            {
+                let d = t.device_mut(pc).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 10), 24));
+                d.dns = None; // DNS не настроен!
+            }
+            {
+                let d = t.device_mut(srv).unwrap();
+                d.ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 2), 24));
+                d.server.dns.enabled = true;
+                d.server.dns.records.push(("corp.local".into(), Ipv4Addr::new(192, 168, 5, 2)));
+            }
+            assert!(
+                dns_lookup_from(&t, pc, "corp.local").is_err(),
+                "DNS не должен резолвиться, если у клиента не задан DNS-сервер"
+            );
+            t.device_mut(pc).unwrap().dns = Some(Ipv4Addr::new(192, 168, 5, 2));
+            assert_eq!(
+                dns_lookup_from(&t, pc, "corp.local"),
+                Ok(Ipv4Addr::new(192, 168, 5, 2))
+            );
+
+            // Почтовый сервер без IP
+            let mail_srv = t.add_device(DevKind::Server, (400.0, 0.0));
+            t.device_mut(mail_srv).unwrap().server.email.enabled = true;
+            t.device_mut(mail_srv).unwrap().server.email.domain = "corp.local".into();
+            let mail_res = send_email(&mut t, pc, "bob@corp.local", "Hi", "Body");
+            assert!(mail_res.is_err(), "send_email должен возвращать ошибку, если у почтового сервера нет IP");
+        }
     }
 }
 

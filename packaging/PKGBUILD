@@ -1,28 +1,31 @@
-# Maintainer: Net Topology Simulator (NTS) Contributors (see README)
+# Maintainer: Net Topology Simulator (NTS) Contributors <https://github.com/PivnoYBito4ek/Net-Topology-Simulator>
 pkgname=nts
-pkgver=1.4.9
+pkgver=1.5.0
 pkgrel=1
-pkgdesc="Net Topology Simulator (NTS) — альтернатива Cisco Packet Tracer с открытым кодом"
+pkgdesc="Net Topology Simulator (NTS) — симулятор сетей с открытым исходным кодом (L2/L3, СЗИ, ИБ, IoT, SNMP)"
 arch=('x86_64')
 url="https://github.com/PivnoYBito4ek/Net-Topology-Simulator"
 license=('GPL-3.0-or-later')
 depends=('gtk3' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
-makedepends=('cargo' 'pkgconf' 'gtk3')
-# Репозиторий сейчас приватный: для AUR source нужно заменить на публичный
-# архив релиза после публикации репозитория/релиза.
-source=("git+https://github.com/PivnoYBito4ek/Net-Topology-Simulator.git#tag=v${pkgver}")
+makedepends=('cargo' 'rust' 'pkgconf' 'gtk3' 'git')
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/PivnoYBito4ek/Net-Topology-Simulator/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 build() {
-  cd "$srcdir/Net-Topology-Simulator"
+  cd "Net-Topology-Simulator-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
   cargo build --release --locked
 }
 
 package() {
-  cd "$srcdir/Net-Topology-Simulator"
+  cd "Net-Topology-Simulator-${pkgver}"
   install -Dm755 "target/release/NTS" "$pkgdir/usr/bin/nts"
   install -Dm644 packaging/nts.desktop "$pkgdir/usr/share/applications/nts.desktop"
   install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/nts.png"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -dm755 "$pkgdir/usr/share/nts/demos"
+  for f in demo_*.ept; do
+    [ -f "$f" ] && install -Dm644 "$f" "$pkgdir/usr/share/nts/demos/$(basename "$f")"
+  done
 }

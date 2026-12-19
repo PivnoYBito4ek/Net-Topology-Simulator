@@ -141,6 +141,16 @@ pub enum DevKind {
     IotLight,
     HomeGateway,
     WifiRouter,
+    /// Межсетевой экран нового поколения (NGFW / stateful + IPS).
+    Ngfw,
+    /// СКЗИ / ГОСТ VPN-шлюз (Континент / ViPNet / Eltex СКЗИ).
+    CryptoGateway,
+    /// Сенсор обнаружения и предотвращения вторжений (IDS/IPS).
+    IdsIps,
+    /// Сервер сбора и корреляции событий ИБ (SIEM).
+    SiemServer,
+    /// Сервер аутентификации (AAA / RADIUS / TACACS+).
+    AaaServer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -151,6 +161,7 @@ pub enum Category {
     EndDevices,
     Telephony,
     Iot,
+    Security,
 }
 
 impl Category {
@@ -162,10 +173,11 @@ impl Category {
             Category::EndDevices => "Конечные устройства",
             Category::Telephony => "Телефония",
             Category::Iot => "IoT",
+            Category::Security => "СЗИ (ИБ)",
         }
     }
 
-    pub fn all() -> [Category; 6] {
+    pub fn all() -> [Category; 7] {
         [
             Category::Routers,
             Category::Switches,
@@ -173,6 +185,7 @@ impl Category {
             Category::EndDevices,
             Category::Telephony,
             Category::Iot,
+            Category::Security,
         ]
     }
 }
@@ -185,7 +198,7 @@ pub enum PortMedia {
 }
 
 impl DevKind {
-    pub const ALL: [DevKind; 35] = [
+    pub const ALL: [DevKind; 40] = [
         DevKind::Esr10,
         DevKind::Esr12v,
         DevKind::Esr20,
@@ -221,6 +234,11 @@ impl DevKind {
         DevKind::IotLight,
         DevKind::HomeGateway,
         DevKind::WifiRouter,
+        DevKind::Ngfw,
+        DevKind::CryptoGateway,
+        DevKind::IdsIps,
+        DevKind::SiemServer,
+        DevKind::AaaServer,
     ];
 
     pub fn key(self) -> &'static str {
@@ -260,6 +278,11 @@ impl DevKind {
             DevKind::IotLight => "iotlight",
             DevKind::HomeGateway => "homegateway",
             DevKind::WifiRouter => "wifirouter",
+            DevKind::Ngfw => "ngfw",
+            DevKind::CryptoGateway => "cryptogw",
+            DevKind::IdsIps => "idsips",
+            DevKind::SiemServer => "siem",
+            DevKind::AaaServer => "aaa",
         }
     }
 
@@ -304,6 +327,11 @@ impl DevKind {
             DevKind::IotLight => "IoT-лампа",
             DevKind::HomeGateway => "Home Gateway",
             DevKind::WifiRouter => "Router Wi-Fi 4p",
+            DevKind::Ngfw => "NGFW Firewall",
+            DevKind::CryptoGateway => "СКЗИ ГОСТ-шлюз",
+            DevKind::IdsIps => "IDS/IPS Сенсор",
+            DevKind::SiemServer => "SIEM Сервер",
+            DevKind::AaaServer => "AAA/RADIUS Сервер",
         }
     }
 
@@ -344,6 +372,11 @@ impl DevKind {
             DevKind::IotLight => "IoT-лампа",
             DevKind::HomeGateway => "IoT-шлюз Home Gateway",
             DevKind::WifiRouter => "Беспроводной маршрутизатор Wi-Fi 6",
+            DevKind::Ngfw => "Межсетевой экран NGFW (IPS/Zone)",
+            DevKind::CryptoGateway => "СКЗИ / ГОСТ VPN-шлюз (КС1–КС3)",
+            DevKind::IdsIps => "Система обнаружения/предотвращения вторжений (СОВ)",
+            DevKind::SiemServer => "Сервер корреляции событий ИБ (SIEM)",
+            DevKind::AaaServer => "Сервер аутентификации AAA (RADIUS/TACACS+)",
         }
     }
 
@@ -381,23 +414,33 @@ impl DevKind {
             | DevKind::IotThermostat
             | DevKind::IotLight
             | DevKind::HomeGateway => Category::Iot,
+            DevKind::Ngfw
+            | DevKind::CryptoGateway
+            | DevKind::IdsIps
+            | DevKind::SiemServer
+            | DevKind::AaaServer => Category::Security,
         }
+    }
+
+    pub fn is_security(self) -> bool {
+        self.category() == Category::Security
     }
 
     pub fn is_router(self) -> bool {
         self.category() == Category::Routers
+            || matches!(self, DevKind::Ngfw | DevKind::CryptoGateway)
     }
 
     pub fn is_switch(self) -> bool {
         self.category() == Category::Switches
     }
 
-    /// Конечные устройства (включая телефонию и IoT).
+    /// Конечные устройства (включая телефонию, IoT и серверы SIEM/AAA).
     pub fn is_end_device(self) -> bool {
         matches!(
             self.category(),
             Category::EndDevices | Category::Telephony | Category::Iot
-        )
+        ) || matches!(self, DevKind::SiemServer | DevKind::AaaServer)
     }
 
     pub fn is_phone(self) -> bool {
@@ -514,6 +557,14 @@ impl DevKind {
                 DevKind::IotLight => "Light ",
                 _ => "IoT ",
             },
+            Category::Security => match self {
+                DevKind::Ngfw => "NGFW ",
+                DevKind::CryptoGateway => "CryptoGW ",
+                DevKind::IdsIps => "IDS/IPS ",
+                DevKind::SiemServer => "SIEM ",
+                DevKind::AaaServer => "AAA ",
+                _ => "SEC ",
+            },
         }
     }
 
@@ -551,6 +602,11 @@ impl DevKind {
             | DevKind::IotLight => (94, 204, 160),
             DevKind::HomeGateway => (86, 190, 232),
             DevKind::WifiRouter => (52, 172, 158),
+            DevKind::Ngfw => (214, 68, 68),
+            DevKind::CryptoGateway => (166, 92, 224),
+            DevKind::IdsIps => (232, 154, 42),
+            DevKind::SiemServer => (54, 158, 214),
+            DevKind::AaaServer => (78, 186, 134),
         }
     }
 
@@ -655,6 +711,20 @@ impl DevKind {
             DevKind::Laptop | DevKind::Smartphone => {
                 v.push(("eth0".to_string(), PortMedia::Copper));
                 v.push(("wlan0".to_string(), PortMedia::Wireless));
+            }
+            DevKind::Ngfw => {
+                v.extend(gi(6));
+                v.extend(sfp(2));
+            }
+            DevKind::CryptoGateway => {
+                v.extend(gi(4));
+                v.extend(sfp(2));
+            }
+            DevKind::IdsIps => {
+                v.extend(gi(4));
+            }
+            DevKind::SiemServer | DevKind::AaaServer => {
+                v.push(("eth0".to_string(), PortMedia::Copper));
             }
             _ => v.push(("eth0".to_string(), PortMedia::Copper)),
         }
@@ -917,7 +987,12 @@ impl AclRule {
     }
 
     pub fn matches(&self, proto: &str, src: Ipv4Addr, dst: Ipv4Addr, dport: Option<u16>) -> bool {
-        if self.proto != "ip" && self.proto != proto {
+        let proto_ok = match self.proto.as_str() {
+            "ip" => true,
+            "icmp" => proto == "icmp" || proto == "icmp-reply",
+            other => other == proto,
+        };
+        if !proto_ok {
             return false;
         }
         if let Some(s) = self.src {
@@ -930,8 +1005,8 @@ impl AclRule {
                 return false;
             }
         }
-        if let (Some(want), Some(got)) = (self.dst_port, dport) {
-            if want != got {
+        if let Some(want) = self.dst_port {
+            if dport != Some(want) {
                 return false;
             }
         }
@@ -955,14 +1030,17 @@ impl Acl {
         }
     }
 
-    /// Возвращает true, если трафик разрешён (нет правил — разрешено).
+    /// Возвращает true, если трафик разрешён (пустой ACL — разрешено; непустой — implicit deny any).
     pub fn permits(&self, proto: &str, src: Ipv4Addr, dst: Ipv4Addr, dport: Option<u16>) -> bool {
+        if self.rules.is_empty() {
+            return true;
+        }
         for r in &self.rules {
             if r.matches(proto, src, dst, dport) {
                 return r.action == AclAction::Permit;
             }
         }
-        true
+        false
     }
 
     pub fn kind_ru(&self) -> &'static str {
@@ -1058,11 +1136,20 @@ pub struct SnmpCfg {
     pub enabled: bool,
     pub community: String,
     pub access: String,
+    /// Все настроенные community (имя, "ro" | "rw"), включая одновременные public/private.
+    pub communities: Vec<(String, String)>,
     pub location: String,
     pub contact: String,
     pub traps: bool,
     pub host: Option<Ipv4Addr>,
+    /// Получатели ловушек: (ip, version, community).
+    pub trap_hosts: Vec<(Ipv4Addr, String, String)>,
     pub version: String,
+    /// Счётчики MIB-2 snmp (.1.3.6.1.2.1.11).
+    pub in_pkts: u32,
+    pub out_pkts: u32,
+    pub bad_communities: u32,
+    pub out_traps: u32,
 }
 
 impl Default for SnmpCfg {
@@ -1071,13 +1158,259 @@ impl Default for SnmpCfg {
             enabled: false,
             community: "public".to_string(),
             access: "ro".to_string(),
+            communities: Vec::new(),
             location: String::new(),
             contact: String::new(),
             traps: false,
             host: None,
+            trap_hosts: Vec::new(),
             version: "2c".to_string(),
+            in_pkts: 0,
+            out_pkts: 0,
+            bad_communities: 0,
+            out_traps: 0,
         }
     }
+}
+
+impl SnmpCfg {
+    pub fn set_community(&mut self, comm: &str, access: &str) {
+        let acc = if access.eq_ignore_ascii_case("rw") {
+            "rw".to_string()
+        } else {
+            "ro".to_string()
+        };
+        if self.communities.is_empty() && self.enabled && !self.community.is_empty() && self.community != comm {
+            self.communities
+                .push((self.community.clone(), self.access.clone()));
+        }
+        if let Some(entry) = self.communities.iter_mut().find(|(c, _)| c == comm) {
+            entry.1 = acc.clone();
+        } else {
+            self.communities.push((comm.to_string(), acc.clone()));
+        }
+        self.community = comm.to_string();
+        self.access = acc;
+        self.enabled = true;
+    }
+
+    pub fn remove_community(&mut self, comm: Option<&str>) {
+        match comm {
+            Some(c) => {
+                self.communities.retain(|(name, _)| name != c);
+                if let Some((first_c, first_a)) = self.communities.first().cloned() {
+                    self.community = first_c;
+                    self.access = first_a;
+                } else if self.community == c {
+                    self.enabled = false;
+                }
+            }
+            None => {
+                self.communities.clear();
+                self.enabled = false;
+            }
+        }
+    }
+
+    pub fn effective_communities(&self) -> Vec<(String, String)> {
+        let mut out = self.communities.clone();
+        if !self.community.is_empty() && !out.iter().any(|(c, _)| c == &self.community) {
+            out.insert(0, (self.community.clone(), self.access.clone()));
+        }
+        out
+    }
+
+    pub fn allows_read(&self, comm: &str) -> bool {
+        self.enabled
+            && ((!self.community.is_empty() && self.community == comm)
+                || self.communities.iter().any(|(c, _)| c == comm))
+    }
+
+    pub fn allows_write(&self, comm: &str) -> bool {
+        self.enabled
+            && ((!self.community.is_empty()
+                && self.community == comm
+                && self.access.eq_ignore_ascii_case("rw"))
+                || self
+                    .communities
+                    .iter()
+                    .any(|(c, a)| c == comm && a.eq_ignore_ascii_case("rw")))
+    }
+
+    pub fn add_trap_host(&mut self, ip: Ipv4Addr, version: Option<&str>, comm: Option<&str>) {
+        let ver = version.unwrap_or(&self.version).to_string();
+        let cm = comm
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                if self.community.is_empty() {
+                    "public".to_string()
+                } else {
+                    self.community.clone()
+                }
+            });
+        if let Some(h) = self.host {
+            if h != ip && !self.trap_hosts.iter().any(|(x, _, _)| *x == h) {
+                self.trap_hosts
+                    .push((h, self.version.clone(), self.community.clone()));
+            }
+        }
+        if let Some(entry) = self.trap_hosts.iter_mut().find(|(x, _, _)| *x == ip) {
+            entry.1 = ver.clone();
+            entry.2 = cm;
+        } else {
+            self.trap_hosts.push((ip, ver.clone(), cm));
+        }
+        self.host = Some(ip);
+        self.version = ver;
+        self.enabled = true;
+    }
+
+    pub fn remove_trap_host(&mut self, ip: Option<Ipv4Addr>) {
+        match ip {
+            Some(addr) => {
+                self.trap_hosts.retain(|(x, _, _)| *x != addr);
+                if self.host == Some(addr) {
+                    self.host = self.trap_hosts.first().map(|(x, _, _)| *x);
+                }
+            }
+            None => {
+                self.trap_hosts.clear();
+                self.host = None;
+            }
+        }
+    }
+
+    pub fn effective_trap_hosts(&self) -> Vec<(Ipv4Addr, String, String)> {
+        let mut out = self.trap_hosts.clone();
+        if let Some(h) = self.host {
+            if !out.iter().any(|(x, _, _)| *x == h) {
+                let cm = if self.community.is_empty() {
+                    "public".to_string()
+                } else {
+                    self.community.clone()
+                };
+                out.insert(0, (h, self.version.clone(), cm));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SnmpTrapKind {
+    ColdStart,
+    WarmStart,
+    LinkDown,
+    LinkUp,
+    AuthFailure,
+    ConfigChange,
+    OspfNeighborChange,
+    TestTrap,
+}
+
+impl SnmpTrapKind {
+    pub fn oid(self) -> &'static str {
+        match self {
+            SnmpTrapKind::ColdStart => ".1.3.6.1.6.3.1.1.5.1",
+            SnmpTrapKind::WarmStart => ".1.3.6.1.6.3.1.1.5.2",
+            SnmpTrapKind::LinkDown => ".1.3.6.1.6.3.1.1.5.3",
+            SnmpTrapKind::LinkUp => ".1.3.6.1.6.3.1.1.5.4",
+            SnmpTrapKind::AuthFailure => ".1.3.6.1.6.3.1.1.5.5",
+            SnmpTrapKind::ConfigChange => ".1.3.6.1.4.1.9.9.43.2.0.1",
+            SnmpTrapKind::OspfNeighborChange => ".1.3.6.1.2.1.14.16.2.2",
+            SnmpTrapKind::TestTrap => ".1.3.6.1.4.1.35265.1.999.0.1",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SnmpTrapKind::ColdStart => "coldStart",
+            SnmpTrapKind::WarmStart => "warmStart",
+            SnmpTrapKind::LinkDown => "linkDown",
+            SnmpTrapKind::LinkUp => "linkUp",
+            SnmpTrapKind::AuthFailure => "authenticationFailure",
+            SnmpTrapKind::ConfigChange => "entConfigChange",
+            SnmpTrapKind::OspfNeighborChange => "ospfNbrStateChange",
+            SnmpTrapKind::TestTrap => "ntsTestNotification",
+        }
+    }
+
+    pub fn generic_code(self) -> u8 {
+        match self {
+            SnmpTrapKind::ColdStart => 0,
+            SnmpTrapKind::WarmStart => 1,
+            SnmpTrapKind::LinkDown => 2,
+            SnmpTrapKind::LinkUp => 3,
+            SnmpTrapKind::AuthFailure => 4,
+            SnmpTrapKind::ConfigChange | SnmpTrapKind::OspfNeighborChange | SnmpTrapKind::TestTrap => 6,
+        }
+    }
+
+    pub fn severity_ru(self) -> &'static str {
+        match self {
+            SnmpTrapKind::LinkDown | SnmpTrapKind::AuthFailure => "Высокий",
+            SnmpTrapKind::ConfigChange | SnmpTrapKind::OspfNeighborChange | SnmpTrapKind::ColdStart => "Средний",
+            SnmpTrapKind::LinkUp | SnmpTrapKind::WarmStart | SnmpTrapKind::TestTrap => "Инфо",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SnmpTrapRecord {
+    pub id: u32,
+    pub uptime_ticks: u32,
+    pub agent_id: DevId,
+    pub agent_name: String,
+    pub src_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    pub version: String,
+    pub community: String,
+    pub kind: SnmpTrapKind,
+    pub trap_oid: String,
+    pub summary: String,
+    pub varbinds: Vec<(String, String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SnmpManagerCfg {
+    pub enabled: bool,
+    pub port: u16,
+    pub community_filter: String,
+    pub traps: Vec<SnmpTrapRecord>,
+}
+
+impl Default for SnmpManagerCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 162,
+            community_filter: String::new(),
+            traps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SnmpNetEvent {
+    pub src_dev: DevId,
+    pub src_ip: Option<Ipv4Addr>,
+    pub dst_ip: Ipv4Addr,
+    /// "GetRequest" | "GetNextRequest" | "GetBulkRequest" | "SetRequest" | "SNMPv2-Trap"
+    pub pdu_type: String,
+    pub version: String,
+    pub community: String,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub oid_summary: String,
+    pub value_summary: String,
+    pub success: bool,
+    pub fail_reason: String,
+    pub rtt_ms: u32,
+    pub encrypted: bool,
+    pub tunnel: bool,
+    pub nat: Vec<String>,
+    pub l3_path: Vec<DevId>,
+    pub round_trip: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,11 +1653,189 @@ pub struct AaaCfg {
     pub users: Vec<(String, String)>,
 }
 
+/// Метод криптозащиты (СКЗИ / TLS) канала IoT.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IotCryptoMode {
+    /// Открытый канал (уязвим для перехвата и подмены команд).
+    #[default]
+    None,
+    /// Стандартный TLS 1.3 / DTLS.
+    Tls13,
+    /// Отечественное СКЗИ: ГОСТ Р 34.12-2015 «Кузнечик» + ГОСТ Р 34.13-2015 (КС1/КС2).
+    GostKuznechik,
+    /// Облегчённый блочный шифр ГОСТ Р 34.12-2015 «Магма» (64-бит блок для датчиков IoT).
+    GostMagma,
+    /// ГОСТ TLS (ГОСТ Р 34.10-2012 / 34.11-2012 «Стрибог», аутентификация по сертификатам).
+    GostTls,
+}
+
+impl IotCryptoMode {
+    pub const ALL: [IotCryptoMode; 5] = [
+        IotCryptoMode::None,
+        IotCryptoMode::Tls13,
+        IotCryptoMode::GostKuznechik,
+        IotCryptoMode::GostMagma,
+        IotCryptoMode::GostTls,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            IotCryptoMode::None => "none",
+            IotCryptoMode::Tls13 => "tls13",
+            IotCryptoMode::GostKuznechik => "gost-kuznechik",
+            IotCryptoMode::GostMagma => "gost-magma",
+            IotCryptoMode::GostTls => "gost-tls",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        match k.trim().to_ascii_lowercase().as_str() {
+            "tls13" | "tls" => IotCryptoMode::Tls13,
+            "gost-kuznechik" | "kuznechik" => IotCryptoMode::GostKuznechik,
+            "gost-magma" | "magma" => IotCryptoMode::GostMagma,
+            "gost-tls" | "gosttls" => IotCryptoMode::GostTls,
+            _ => IotCryptoMode::None,
+        }
+    }
+
+    pub fn title_ru(self) -> &'static str {
+        match self {
+            IotCryptoMode::None => "Нет (открытый канал)",
+            IotCryptoMode::Tls13 => "TLS 1.3 / DTLS",
+            IotCryptoMode::GostKuznechik => "СКЗИ ГОСТ «Кузнечик» (Р 34.12-2015)",
+            IotCryptoMode::GostMagma => "СКЗИ ГОСТ «Магма» (облегчённый IoT)",
+            IotCryptoMode::GostTls => "ГОСТ TLS (Р 34.10-2012 / «Стрибог»)",
+        }
+    }
+
+    pub fn is_encrypted(self) -> bool {
+        self != IotCryptoMode::None
+    }
+
+    pub fn is_gost(self) -> bool {
+        matches!(
+            self,
+            IotCryptoMode::GostKuznechik | IotCryptoMode::GostMagma | IotCryptoMode::GostTls
+        )
+    }
+
+    pub fn protocol_label(self) -> &'static str {
+        match self {
+            IotCryptoMode::None => "HTTP/MQTT (plain)",
+            IotCryptoMode::Tls13 => "HTTPS/MQTT-TLS 1.3",
+            IotCryptoMode::GostKuznechik => "IoT-СКЗИ (Кузнечик)",
+            IotCryptoMode::GostMagma => "IoT-СКЗИ (Магма)",
+            IotCryptoMode::GostTls => "HTTPS/ГОСТ-TLS",
+        }
+    }
+}
+
+/// Запись журнала аудита доступа к IoT-устройству.
+#[derive(Clone, Debug)]
+pub struct IotAccessEvent {
+    pub tick: u64,
+    pub actor_dev: Option<DevId>,
+    pub actor_name: String,
+    pub actor_ip: Option<Ipv4Addr>,
+    pub actor_mac: String,
+    /// "Read" | "Toggle" | "Register" | "Unauthorized"
+    pub action: String,
+    pub protocol: String,
+    pub crypto_used: String,
+    pub allowed: bool,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct IotServiceCfg {
     pub enabled: bool,
     /// Remote Control API (в CPT 9.0.0 ограничен).
     pub remote_api: bool,
+    /// Требуемый метод криптозащиты (СКЗИ/TLS) на IoT-сервере/шлюзе.
+    pub crypto_mode: IotCryptoMode,
+    /// Сводный журнал доступа к IoT-сервису.
+    pub access_log: Vec<IotAccessEvent>,
+}
+
+/// Настройки защиты (СЗИ, L2/L3-механизмы, ГОСТ СКЗИ) и счётчики аналитики устройства.
+#[derive(Clone, Debug)]
+pub struct SecurityCfg {
+    /// Защита от Rogue DHCP на коммутаторе.
+    pub dhcp_snooping: bool,
+    /// Dynamic ARP Inspection (защита от ARP Spoofing / MITM).
+    pub dai_enabled: bool,
+    /// Port Security (защита от MAC Flooding).
+    pub port_security: bool,
+    /// Unicast RPF (защита от IP Spoofing на маршрутизаторе/МЭ).
+    pub urpf_enabled: bool,
+    /// Сигнатурное обнаружение вторжений (IDS/IPS).
+    pub ips_enabled: bool,
+    /// Активная блокировка вторжений (inline IPS vs пассивный IDS).
+    pub ips_inline_block: bool,
+    /// Класс СКЗИ по Приказу ФСБ № 378 ("КС1" | "КС2" | "КС3").
+    pub gost_class: String,
+    /// Алгоритм СКЗИ ("Кузнечик" | "Магма" | "ГОСТ TLS").
+    pub gost_cipher: String,
+    /// Зона безопасности МЭ ("Trust" | "DMZ" | "Untrust").
+    pub security_zone: String,
+    /// Счётчики трафика и событий безопасности (runtime).
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub acl_drops: u64,
+    pub nat_translations: u64,
+    pub ipsec_encrypted_bytes: u64,
+}
+
+impl Default for SecurityCfg {
+    fn default() -> Self {
+        Self {
+            dhcp_snooping: false,
+            dai_enabled: false,
+            port_security: false,
+            urpf_enabled: false,
+            ips_enabled: false,
+            ips_inline_block: false,
+            gost_class: "КС1".to_string(),
+            gost_cipher: "Кузнечик".to_string(),
+            security_zone: "Trust".to_string(),
+            rx_packets: 0,
+            tx_packets: 0,
+            acl_drops: 0,
+            nat_translations: 0,
+            ipsec_encrypted_bytes: 0,
+        }
+    }
+}
+
+/// Событие ИБ для корреляции в SIEM.
+#[derive(Clone, Debug)]
+pub struct SiemEvent {
+    pub id: u32,
+    pub tick: u64,
+    /// "Critical" | "High" | "Medium" | "Low" | "Info"
+    pub severity: String,
+    pub source_dev: String,
+    pub target_dev: String,
+    pub category: String,
+    pub blocked: bool,
+    pub blocker: String,
+    pub details: String,
+}
+
+/// Запись NetFlow / таблицы сессий для аналитики трафика.
+#[derive(Clone, Debug)]
+pub struct FlowRecord {
+    pub id: u32,
+    pub src_name: String,
+    pub src_ip: String,
+    pub dst_name: String,
+    pub dst_ip: String,
+    pub proto: String,
+    pub port: Option<u16>,
+    /// "Permit" | "Deny" | "NAT" | "Encrypt" | "AttackBlocked" | "AttackSuccess"
+    pub action: String,
+    pub hops: usize,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1386,6 +1897,10 @@ pub struct IotCfg {
     pub remote_control: bool,
     pub state: String,
     pub thing: String,
+    /// Метод СКЗИ/TLS для канала связи с IoT-сервером.
+    pub crypto_mode: IotCryptoMode,
+    /// Журнал аудита доступа к данному IoT-устройству.
+    pub access_log: Vec<IotAccessEvent>,
 }
 
 impl Default for IotCfg {
@@ -1396,6 +1911,8 @@ impl Default for IotCfg {
             remote_control: true,
             state: "off".to_string(),
             thing: String::new(),
+            crypto_mode: IotCryptoMode::None,
+            access_log: Vec::new(),
         }
     }
 }
@@ -1433,6 +1950,10 @@ pub struct Device {
     pub iot: IotCfg,
     /// Пользовательская программа устройства (мини-язык, как в PT).
     pub program: String,
+    /// SNMP Manager / Trap Receiver (UDP 162) для отслеживания входящих Trap-сообщений.
+    pub snmp_manager: SnmpManagerCfg,
+    /// Настройки защиты (СЗИ, L2/L3-защита, ГОСТ СКЗИ) и счётчики трафика.
+    pub security: SecurityCfg,
 }
 
 impl Device {
@@ -1448,7 +1969,7 @@ impl Device {
                 }
             } else if kind.is_router() {
                 PortMode::Routed
-            } else if kind.is_switch() || kind.is_iot_gateway() {
+            } else if kind.is_switch() || kind.is_iot_gateway() || kind == DevKind::IdsIps {
                 PortMode::Access(1)
             } else if kind == DevKind::Wep2ac
                 || kind == DevKind::Wep3ax
@@ -1504,7 +2025,35 @@ impl Device {
             arp: Vec::new(),
             iot: IotCfg::default(),
             program: String::new(),
+            snmp_manager: SnmpManagerCfg {
+                enabled: kind.category() == Category::EndDevices || kind == DevKind::SiemServer,
+                port: 162,
+                community_filter: String::new(),
+                traps: Vec::new(),
+            },
+            security: SecurityCfg::default(),
         };
+        match kind {
+            DevKind::Ngfw => {
+                dev.security.ips_enabled = true;
+                dev.security.ips_inline_block = true;
+                dev.security.urpf_enabled = true;
+                dev.security.security_zone = "DMZ".to_string();
+            }
+            DevKind::CryptoGateway => {
+                dev.security.gost_class = "КС2".to_string();
+                dev.security.gost_cipher = "Кузнечик".to_string();
+                dev.security.urpf_enabled = true;
+            }
+            DevKind::IdsIps => {
+                dev.security.ips_enabled = true;
+                dev.security.ips_inline_block = true;
+            }
+            DevKind::AaaServer => {
+                dev.server.aaa.enabled = true;
+            }
+            _ => {}
+        }
         if kind.is_ap() {
             dev.wireless.enabled = true;
             dev.wireless.ssid = "NTS-WiFi".to_string();
@@ -1539,20 +2088,22 @@ impl Device {
     pub fn l3_ifaces(&self) -> Vec<(String, Ipv4Net)> {
         let mut v = Vec::new();
         for p in &self.ports {
-            if p.is_l3() {
+            if p.enabled && p.is_l3() {
                 if let Some(ip) = p.ip {
                     v.push((p.name.clone(), ip));
                 }
             }
         }
         for (id, vlan) in &self.vlans {
-            if let Some(ip) = vlan.ip {
-                v.push((format!("vlan{id}"), ip));
+            if vlan.enabled {
+                if let Some(ip) = vlan.ip {
+                    v.push((format!("vlan{id}"), ip));
+                }
             }
         }
         for t in &self.tunnels {
-            if let Some(ip) = t.ip {
-                if t.enabled {
+            if t.enabled {
+                if let Some(ip) = t.ip {
                     v.push((t.name(), ip));
                 }
             }
@@ -1719,6 +2270,7 @@ impl Device {
             Category::EndDevices => format!("{} host software", self.model()),
             Category::Telephony => format!("NTS PBX Software, Version 1.4.1, {}", self.model()),
             Category::Iot => format!("NTS IoT Software, Version 1.0.3, {}", self.model()),
+            Category::Security => format!("NTS Security OS, Version 2.0 (ФСТЭК/ГОСТ), {}", self.model()),
         }
     }
 
@@ -1961,10 +2513,9 @@ impl Device {
             s.push_str("!\n");
         }
         if self.snmp.enabled {
-            s.push_str(&format!(
-                "snmp-server community {} {}\n",
-                self.snmp.community, self.snmp.access
-            ));
+            for (comm, acc) in self.snmp.effective_communities() {
+                s.push_str(&format!("snmp-server community {comm} {acc}\n"));
+            }
             if !self.snmp.location.is_empty() {
                 s.push_str(&format!("snmp-server location {}\n", self.snmp.location));
             }
@@ -1974,11 +2525,8 @@ impl Device {
             if self.snmp.traps {
                 s.push_str("snmp-server enable traps\n");
             }
-            if let Some(h) = self.snmp.host {
-                s.push_str(&format!(
-                    "snmp-server host {} version {} {}\n",
-                    h, self.snmp.version, self.snmp.community
-                ));
+            for (h, ver, comm) in self.snmp.effective_trap_hosts() {
+                s.push_str(&format!("snmp-server host {h} version {ver} {comm}\n"));
             }
         }
         if self.stp.enabled && self.kind.is_switch() {
@@ -2132,6 +2680,16 @@ pub struct Topology {
     pub next_link_id: LinkId,
     /// В режиме симуляции беспроводная связь не ограничена сигналом/расстоянием.
     pub sim_wireless_unlimited: bool,
+    /// Счётчик порядковых номеров SNMP Trap-сообщений.
+    pub next_trap_id: u32,
+    /// Очередь сетевых событий SNMP (для визуализации в режиме симуляции и журнала PDU).
+    pub snmp_events: Vec<SnmpNetEvent>,
+    /// Журнал событий ИБ (SIEM).
+    pub siem_events: Vec<SiemEvent>,
+    /// Журнал сетевых потоков / сессий (NetFlow).
+    pub flow_log: Vec<FlowRecord>,
+    /// Логический счётчик событий безопасности/IoT.
+    pub security_tick: u64,
 }
 
 impl Default for Topology {
@@ -2149,6 +2707,11 @@ impl Topology {
             next_id: 1,
             next_link_id: 1,
             sim_wireless_unlimited: false,
+            next_trap_id: 1,
+            snmp_events: Vec::new(),
+            siem_events: Vec::new(),
+            flow_log: Vec::new(),
+            security_tick: 0,
         }
     }
 
