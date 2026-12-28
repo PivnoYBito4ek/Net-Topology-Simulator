@@ -5,6 +5,7 @@ pub mod canvas;
 pub mod device;
 pub mod icons;
 pub mod security;
+pub mod shell;
 pub mod terminal;
 pub mod wifi;
 pub mod theme;
@@ -21,7 +22,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "Net Topology Simulator (NTS)";
-pub const APP_VERSION: &str = "1.5.0";
+pub const APP_VERSION: &str = "2.0.0";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -29,6 +30,13 @@ pub enum Tool {
     Connect,
     Delete,
     SimplePdu,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum RightTab {
+    Simulation,
+    Device,
+    Security,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -833,6 +841,9 @@ pub struct App {
     pub palette_cat: Category,
     pub sessions: BTreeMap<DevId, CliSession>,
     pub cli_dev: Option<DevId>,
+    pub cli_tabs: Vec<DevId>,
+    pub cli_paste_open: bool,
+    pub cli_paste_buf: String,
     pub bottom_tab: BottomTab,
     pub dialog: Dialog,
     pub dialog_text: String,
@@ -846,7 +857,7 @@ pub struct App {
     pub sim_filters: Vec<(String, bool)>,
     pub packet_info: Option<PacketInfoData>,
     pub packet_info_tab: u8,
-    pub anim_env: Option<(egui::Pos2, usize)>,
+    pub anim_env: Option<(egui::Rect, usize)>,
     pub sim_queue: std::collections::VecDeque<SimTask>,
     pub simple_src: Option<DevId>,
     pub scenario: Option<(String, String, bool)>,
@@ -910,6 +921,13 @@ pub struct App {
     pub file_kind: u8,
     pub window_hwnd: usize,
     pub sec_ui: security::SecurityCenterUi,
+    pub right_tab: RightTab,
+    pub dock_open: bool,
+    pub selected_rack_port: usize,
+    pub cable_picker_open: bool,
+    pub cmd_palette_open: bool,
+    pub cmd_palette_query: String,
+    pub cmd_palette_focus: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -922,9 +940,10 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, open: Option<PathBuf>) -> Self {
         let settings = Settings::load();
         let bg_path_applied = settings.bg_image.clone();
-        theme::install(
+        theme::install_full(
             &cc.egui_ctx,
             settings.theme,
+            settings.style_preset,
             settings.accent,
             settings.ui_scale,
             settings.density,
@@ -946,6 +965,9 @@ impl App {
             palette_cat: Category::Routers,
             sessions: BTreeMap::new(),
             cli_dev: None,
+            cli_tabs: Vec::new(),
+            cli_paste_open: false,
+            cli_paste_buf: String::new(),
             bottom_tab: BottomTab::Cli,
             dialog: Dialog::None,
             dialog_text: String::new(),
@@ -1024,6 +1046,13 @@ impl App {
             file_kind: 0,
             window_hwnd: 0,
             sec_ui: security::SecurityCenterUi::default(),
+            right_tab: RightTab::Device,
+            dock_open: false,
+            selected_rack_port: 0,
+            cable_picker_open: false,
+            cmd_palette_open: false,
+            cmd_palette_query: String::new(),
+            cmd_palette_focus: false,
         };
         app.ping_src = app.topo.devices.keys().next().copied();
         if let Some(path) = open {
@@ -1060,6 +1089,7 @@ impl App {
         self.selected = id;
         self.selected_link = None;
         self.name_for = None;
+        self.selected_rack_port = 0;
         if let Some(id) = id {
             if let Some(d) = self.topo.device(id) {
                 self.name_buf = d.name.clone();
@@ -1094,7 +1124,20 @@ impl App {
     }
 
     pub fn open_cli(&mut self, id: DevId) {
+        if let Some(d) = self.topo.device(id) {
+            if !d.powered_on {
+                let name = d.name.clone();
+                let msg = format!("Невозможно открыть CLI: устройство {name} выключено (PWR OFF)");
+                self.status = msg.clone();
+                self.log_line(msg);
+                self.select(Some(id));
+                return;
+            }
+        }
         self.cli_dev = Some(id);
+        if !self.cli_tabs.contains(&id) {
+            self.cli_tabs.push(id);
+        }
         self.bottom_tab = BottomTab::Cli;
         self.focus_cli = true;
         if !self.sessions.contains_key(&id) {
@@ -1102,9 +1145,10 @@ impl App {
             self.sessions.insert(id, s);
         }
         if !self.settings.show_bottom {
-            // нижняя панель скрыта — консоль устройства открываем отдельным окном
-            self.cli_window = Some(id);
+            self.settings.show_bottom = true;
         }
+        self.dock_open = false;
+        self.cable_picker_open = false;
         if let Some(d) = self.topo.device(id) {
             let name = d.name.clone();
             self.log_line(format!("Открыта консоль {name}"));
@@ -1112,7 +1156,7 @@ impl App {
         self.select(Some(id));
     }
 
-    fn spawn_file_dialog(&mut self, kind: u8, file_name: String) {
+    pub(super) fn spawn_file_dialog(&mut self, kind: u8, file_name: String) {
         if self.file_rx.is_some() {
             return;
         }
@@ -1426,7 +1470,7 @@ impl App {
         seed % n
     }
 
-    fn inject_link_fault(&mut self) {
+    pub(super) fn inject_link_fault(&mut self) {
         if self.topo.links.is_empty() {
             self.log_line("Нет связей для имитации обрыва".to_string());
             return;
@@ -1450,7 +1494,7 @@ impl App {
         ));
     }
 
-    fn inject_vlan_fault(&mut self) {
+    pub(super) fn inject_vlan_fault(&mut self) {
         let mut candidates: Vec<(DevId, usize)> = Vec::new();
         for d in self.topo.devices.values() {
             if d.kind.is_switch() {
@@ -1477,7 +1521,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn inject_route_fault(&mut self) {
+    pub(super) fn inject_route_fault(&mut self) {
         let mut candidates: Vec<(DevId, usize)> = Vec::new();
         for d in self.topo.devices.values() {
             if d.kind.is_router() {
@@ -1528,6 +1572,7 @@ impl App {
         self.anim = None;
         self.dirty = false;
         self.reset_history();
+        self.fit_pending = true;
         self.log_line("Загружено VPN-демо: ACL + IPsec + GRE между сайтами".to_string());
     }
 
@@ -1542,6 +1587,7 @@ impl App {
         self.anim = None;
         self.dirty = false;
         self.reset_history();
+        self.fit_pending = true;
         self.log_line("Загружено демо: ПК — коммутатор — Wi-Fi Router — Media Bridge — коммутатор — ПК".to_string());
     }
 
@@ -1556,6 +1602,7 @@ impl App {
         self.anim = None;
         self.dirty = false;
         self.reset_history();
+        self.fit_pending = true;
         self.log_line("Загружено NAT-демо: PAT на Wi-Fi Router".to_string());
     }
 
@@ -1570,6 +1617,7 @@ impl App {
         self.anim = None;
         self.dirty = false;
         self.reset_history();
+        self.fit_pending = true;
         self.log_line("Загружено Wi-Fi-демо: беспроводной маршрутизатор + WPA2".to_string());
     }
 
@@ -1584,6 +1632,7 @@ impl App {
         self.anim = None;
         self.dirty = false;
         self.reset_history();
+        self.fit_pending = true;
         self.log_line("Загружено Media Bridge демо: AP-мост к Wi-Fi Router".to_string());
     }
 
@@ -1665,7 +1714,7 @@ impl App {
         }
     }
 
-    fn save_current(&mut self) {
+    pub(super) fn save_current(&mut self) {
         if let Some(p) = self.file.clone() {
             self.save_path(p);
         } else {
@@ -1689,14 +1738,15 @@ impl App {
         self.bottom_tab = BottomTab::Config;
     }
 
-    fn delete_selected(&mut self) {
+    pub(super) fn delete_selected(&mut self) {
         if let Some(id) = self.selected {
             if let Some(d) = self.topo.device(id) {
                 let name = d.name.clone();
                 self.topo.remove_device(id);
                 self.sessions.remove(&id);
+                self.cli_tabs.retain(|&x| x != id);
                 if self.cli_dev == Some(id) {
-                    self.cli_dev = None;
+                    self.cli_dev = self.cli_tabs.last().copied();
                 }
                 self.select(None);
                 self.dirty = true;
@@ -1710,14 +1760,17 @@ impl App {
         }
     }
 
-    fn set_simulation(&mut self, on: bool) {
+    pub(super) fn set_simulation(&mut self, on: bool) {
         self.simulation = on;
         if on {
-            self.bottom_tab = BottomTab::Simulation;
-            self.settings.show_bottom = true;
-            self.log_line("Режим симуляции: пакеты идут по очереди, захватываются по хопам".to_string());
+            self.right_tab = RightTab::Simulation;
+            self.settings.show_inspector = true;
+            self.log_line("Режим симуляции: пакеты идут по шагам, захватываются по хопам".to_string());
         } else {
             self.sim_queue.clear();
+            self.sim_paused = false;
+            self.anim = None;
+            self.anim_env = None;
             self.log_line("Режим реального времени".to_string());
         }
     }
@@ -1725,8 +1778,8 @@ impl App {
     fn run_ping(&mut self, src: DevId, dst: Ipv4Addr) {
         const MAX_SIM_QUEUE: usize = 64;
         if self.simulation {
-            self.bottom_tab = BottomTab::Simulation;
-            self.settings.show_bottom = true;
+            self.right_tab = RightTab::Simulation;
+            self.settings.show_inspector = true;
             if self.sim_queue.len() >= MAX_SIM_QUEUE {
                 self.log_line(format!(
                     "Очередь симуляции переполнена (макс. {MAX_SIM_QUEUE} пакетов) — дождитесь завершения или нажмите «Сброс»"
@@ -2125,10 +2178,10 @@ impl App {
         }
     }
 
-    fn fit_view(&mut self) {
+    pub(super) fn fit_view(&mut self) {
         if self.topo.devices.is_empty() {
             self.zoom = 1.0;
-            self.pan = Vec2::new(60.0, 60.0);
+            self.pan = Vec2::new(100.0, 80.0);
             return;
         }
         let (mut min, mut max) = (
@@ -2136,21 +2189,26 @@ impl App {
             egui::Pos2::new(f32::MIN, f32::MIN),
         );
         for d in self.topo.devices.values() {
-            min.x = min.x.min(d.pos.0 - 60.0);
-            min.y = min.y.min(d.pos.1 - 50.0);
-            max.x = max.x.max(d.pos.0 + 60.0);
-            max.y = max.y.max(d.pos.1 + 60.0);
+            min.x = min.x.min(d.pos.0 - 44.0);
+            min.y = min.y.min(d.pos.1 - 44.0);
+            max.x = max.x.max(d.pos.0 + if self.settings.label_side { 140.0 } else { 54.0 });
+            max.y = max.y.max(d.pos.1 + 52.0);
         }
-        let avail = self.canvas_rect.size();
+        let left_pad = 78.0;
+        let right_pad = if self.settings.show_inspector { 368.0 } else { 32.0 };
+        let top_pad = 72.0;
+        let bottom_pad = 96.0;
+        let avail_x = (self.canvas_rect.width() - left_pad - right_pad).max(200.0);
+        let avail_y = (self.canvas_rect.height() - top_pad - bottom_pad).max(180.0);
         let w = (max.x - min.x).max(1.0);
         let h = (max.y - min.y).max(1.0);
-        let z = ((avail.x - 40.0) / w)
-            .min((avail.y - 40.0) / h)
-            .clamp(0.3, 2.0);
+        let z = ((avail_x - 32.0) / w)
+            .min((avail_y - 32.0) / h)
+            .clamp(0.35, 1.5);
         self.zoom = z;
         self.pan = Vec2::new(
-            (avail.x - w * z) / 2.0 - min.x * z,
-            (avail.y - h * z) / 2.0 - min.y * z,
+            left_pad + (avail_x - w * z) * 0.5 - min.x * z,
+            top_pad + (avail_y - h * z) * 0.5 - min.y * z,
         );
     }
 
@@ -2262,7 +2320,7 @@ impl App {
         }
     }
 
-    fn capture_visible(&self, cap: &PacketCapture) -> bool {
+    pub(super) fn capture_visible(&self, cap: &PacketCapture) -> bool {
         let checked: Vec<&str> = self
             .sim_filters
             .iter()
@@ -2275,7 +2333,15 @@ impl App {
         cap.layers.iter().any(|l| checked.contains(&l.as_str()))
     }
 
-    fn open_packet_info(&mut self, rec_index: usize, hop: usize, path: &[DevId]) {
+    pub(super) fn open_packet_info(&mut self, rec_index: usize, hop: usize, path: &[DevId]) {
+        // Защита от «фантомного» окна `PDU Information at Device: ?`:
+        // без валидного пути и реально существующего устройства на хопе окно не открываем.
+        let Some(&dev_id) = path.get(hop) else {
+            return;
+        };
+        if self.topo.device(dev_id).is_none() {
+            return;
+        }
         let Some(rec) = self.pdu_records.get(rec_index).cloned() else {
             return;
         };
@@ -2283,7 +2349,7 @@ impl App {
         self.packet_info = Some(build_packet_info(self, &rec, hop, path));
     }
 
-    fn simulation_view(&mut self, ui: &mut Ui) {
+    pub(super) fn simulation_view(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let mut sim = self.simulation;
             if ui.checkbox(&mut sim, "Режим симуляции").changed() {
@@ -2292,7 +2358,7 @@ impl App {
             if ui.button("Отправить ping…").clicked() {
                 self.dialog = Dialog::Ping;
             }
-            if ui.button(if self.sim_paused { "▶ Auto Capture" } else { "⏸ Пауза" }).clicked() {
+            if ui.button(if self.sim_paused { "Продолжить" } else { "Пауза" }).clicked() {
                 self.sim_paused = !self.sim_paused;
             }
             if ui.button("Capture / Forward").clicked() {
@@ -2307,6 +2373,8 @@ impl App {
             if ui.button("Сброс").clicked() {
                 self.captures.clear();
                 self.anim = None;
+                self.anim_env = None;
+                self.packet_info = None;
                 self.sim_queue.clear();
                 ui.ctx().request_repaint();
             }
@@ -2674,16 +2742,22 @@ impl App {
         }
         if anim_finished {
             self.anim = None;
+            self.anim_env = None;
             self.sim_next_at = self.time + 0.4;
             ctx.request_repaint();
         }
-        if self.anim.is_none() && !self.sim_queue.is_empty() && self.time >= self.sim_next_at {
+        if !self.sim_paused
+            && self.anim.is_none()
+            && !self.sim_queue.is_empty()
+            && self.time >= self.sim_next_at
+        {
             self.pop_dispatch_next();
         }
         if self.theme_dirty {
-            theme::apply(
+            theme::apply_full(
                 ctx,
                 self.settings.theme,
+                self.settings.style_preset,
                 self.settings.accent,
                 self.settings.ui_scale,
                 self.settings.density,
@@ -2693,17 +2767,77 @@ impl App {
         }
     }
 
+    pub fn set_workspace_mode(&mut self, mode: u8) {
+        self.settings.style_preset = if mode == 2 { 2 } else { 0 };
+        self.settings.accent = 0;
+        match self.settings.style_preset {
+            0 => {
+                // Проект — проектирование топологии, расстановка и настройка оборудования
+                self.settings.show_zones = false;
+                self.tool = Tool::Select;
+                self.status = "Режим «Проект»: проектирование топологии и настройка оборудования".to_string();
+            }
+            _ => {
+                // ИБ / SOC — аудит безопасности, уязвимые и защищённые сегменты
+                self.settings.show_zones = true;
+                self.settings.show_sec_badges = true;
+                self.settings.show_inspector = true;
+                self.right_tab = RightTab::Security;
+                self.status = "Режим «ИБ / SOC»: анализ уязвимостей и защищённых сегментов сети".to_string();
+            }
+        }
+        self.theme_dirty = true;
+        self.settings.save();
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        let (ctrl, shift, del, esc, f5, f6) = ctx.input(|i| {
+        // Ctrl+K — быстрый поиск / Command Palette (работает глобально)
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::K)) {
+            self.cmd_palette_open = !self.cmd_palette_open;
+            if self.cmd_palette_open {
+                self.cmd_palette_query.clear();
+                self.cmd_palette_focus = true;
+            }
+            return;
+        }
+        if self.cmd_palette_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.cmd_palette_open = false;
+            }
+            return;
+        }
+        let cli_focused = self
+            .cli_dev
+            .map(|d| ctx.memory(|m| m.has_focus(egui::Id::new(("nts_inline_tty", d)))))
+            .unwrap_or(false)
+            || self
+                .cli_window
+                .map(|d| ctx.memory(|m| m.has_focus(egui::Id::new(("nts_inline_tty", d)))))
+                .unwrap_or(false);
+        if cli_focused {
+            return;
+        }
+        let (ctrl, shift, alt, del, esc, f5, f6) = ctx.input(|i| {
             (
                 i.modifiers.ctrl,
                 i.modifiers.shift,
+                i.modifiers.alt,
                 i.key_pressed(egui::Key::Delete),
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::F5),
                 i.key_pressed(egui::Key::F6),
             )
         });
+        if alt && !ctrl {
+            if ctx.input(|i| i.key_pressed(egui::Key::Num1)) {
+                self.set_workspace_mode(0);
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Num2)) {
+                self.set_workspace_mode(2);
+                return;
+            }
+        }
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_current();
         }
@@ -2713,12 +2847,80 @@ impl App {
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::N)) {
             self.new_topology();
         }
-        if !ctrl && !ctx.wants_keyboard_input() {
+        if !ctrl && !alt && !ctx.wants_keyboard_input() {
             if shift && ctx.input(|i| i.key_pressed(egui::Key::S)) {
                 self.set_simulation(!self.simulation);
+            } else if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+                self.placing = Some(DevKind::Mes2408);
+                self.tool = Tool::Select;
+                self.dock_open = false;
+                self.status = format!("Постановка: {} — кликните по холсту (Esc отмена)", DevKind::Mes2408.model());
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+                self.tool = Tool::Select;
+                self.placing = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+                self.tool = Tool::Connect;
+                self.cable_picker_open = true;
+                self.placing = None;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::P)) {
                 self.tool = Tool::SimplePdu;
+                self.placing = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::A)) {
+                self.settings.show_inspector = true;
+                self.right_tab = RightTab::Security;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::D)) {
+                self.tool = Tool::Delete;
+                self.placing = None;
+                self.cable_picker_open = false;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::T)) {
+                if let Some(id) = self.selected.or_else(|| self.topo.devices.keys().next().copied()) {
+                    self.open_cli(id);
+                }
+            }
+            // Быстрые хоткеи для расстановки оборудования
+            let quick_dev = [
+                (egui::Key::R, DevKind::Esr100),
+                (egui::Key::H, DevKind::Pc),
+                (egui::Key::L, DevKind::Laptop),
+                (egui::Key::N, DevKind::Server),
+                (egui::Key::W, DevKind::WifiRouter),
+                (egui::Key::F, DevKind::Ngfw),
+                (egui::Key::G, DevKind::CryptoGateway),
+            ];
+            for (key, kind) in quick_dev {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    self.placing = Some(kind);
+                    self.tool = Tool::Select;
+                    self.dock_open = false;
+                    self.status = format!("Постановка: {} — кликните по холсту (Esc отмена)", kind.model());
+                }
+            }
+            // Цифры 1–7 открывают категории оборудования в нижнем доке
+            let cat_keys = [
+                (egui::Key::Num1, Category::Routers),
+                (egui::Key::Num2, Category::Switches),
+                (egui::Key::Num3, Category::Wireless),
+                (egui::Key::Num4, Category::EndDevices),
+                (egui::Key::Num5, Category::Telephony),
+                (egui::Key::Num6, Category::Iot),
+                (egui::Key::Num7, Category::Security),
+            ];
+            for (key, cat) in cat_keys {
+                if ctx.input(|i| i.key_pressed(key)) {
+                    if self.palette_cat == cat && self.dock_open {
+                        self.dock_open = false;
+                    } else {
+                        self.palette_cat = cat;
+                        self.dock_open = true;
+                        self.settings.show_bottom = false;
+                    }
+                }
             }
         }
         if ctrl && !ctx.wants_keyboard_input() {
@@ -2740,6 +2942,9 @@ impl App {
             self.iface_picker = None;
             self.placing = None;
             self.simple_src = None;
+            self.dock_open = false;
+            self.cable_picker_open = false;
+            self.cmd_palette_open = false;
         }
         if f5 {
             self.load_demo();
@@ -2901,6 +3106,7 @@ impl App {
                         });
                         if ui.button("Сбросить анимацию").clicked() {
                             self.anim = None;
+                            self.anim_env = None;
                             ui.close_menu();
                         }
                     });
@@ -3015,7 +3221,7 @@ impl App {
         });
     }
 
-    fn check_all_pcs(&mut self) {
+    pub(super) fn check_all_pcs(&mut self) {
         let pcs: Vec<DevId> = self
             .topo
             .devices
@@ -3182,22 +3388,19 @@ impl App {
             });
     }
 
-    fn inspector_empty(&mut self, ui: &mut Ui) {
+    pub(super) fn inspector_empty(&mut self, ui: &mut Ui) {
         ui.label(
-            RichText::new("Инспектор")
-                .small()
-                .strong()
-                .color(theme::muted()),
+            RichText::new("Устройство не выбрано")
+                .font(theme::font_medium(13.0))
+                .color(theme::text()),
         );
-        ui.add_space(6.0);
-        ui.label("Устройство не выбрано.");
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Добавьте оборудование из палитры слева. Затем:\n\
-                 • «Кабель» — соедините порты;\n\
-                 • двойной клик — консоль CLI;\n\
-                 • Del — удалить выделенное.",
+                "Выберите категорию на нижней панели, чтобы разместить оборудование.\n\
+                 • Кабель (C) — соединить интерфейсы\n\
+                 • Двойной клик — окно устройства и CLI\n\
+                 • F5 — загрузить демо-топологию",
             )
             .small()
             .color(theme::muted()),
@@ -3211,8 +3414,13 @@ impl App {
                 .color(theme::muted()),
         );
         let mut title = self.topo.title.clone();
+        let edit_w = (ui.available_width() - 4.0).max(120.0);
         if ui
-            .add(egui::TextEdit::singleline(&mut title).desired_width(f32::INFINITY))
+            .add(
+                egui::TextEdit::singleline(&mut title)
+                    .desired_width(edit_w)
+                    .clip_text(true),
+            )
             .changed()
         {
             self.topo.title = title;
@@ -3258,12 +3466,12 @@ impl App {
         );
     }
 
-    fn inspector_link(&mut self, ui: &mut Ui, lid: LinkId) {
+    pub(super) fn inspector_link(&mut self, ui: &mut Ui, lid: LinkId) {
         let Some(link) = self.topo.links.iter().find(|l| l.id == lid).cloned() else {
             self.selected_link = None;
             return;
         };
-        ui.label(RichText::new("СВЯЗЬ").small().strong().color(theme::muted()));
+        ui.label(RichText::new("Связь").small().color(theme::muted()));
         let desc = |ep: Endpoint, topo: &Topology| -> String {
             match topo.device(ep.dev) {
                 Some(d) => format!(
@@ -3294,21 +3502,39 @@ impl App {
         }
     }
 
-    fn inspector_device(&mut self, ui: &mut Ui, id: DevId) {
+    pub(super) fn inspector_device(&mut self, ui: &mut Ui, id: DevId) {
         let Some(dev) = self.topo.device(id).cloned() else {
             self.selected = None;
             return;
         };
-        let accent = icons::accent(dev.kind);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(dev.model()).size(17.0).strong().color(accent));
-            ui.label(
-                RichText::new(dev.kind.title_ru())
-                    .small()
-                    .color(theme::muted()),
-            );
-        });
-        ui.add_space(2.0);
+        if !dev.powered_on {
+            theme::recessed_frame().show(ui, |ui| {
+                ui.label(
+                    RichText::new("Питание выключено (PWR OFF)")
+                        .font(theme::font_medium(12.5))
+                        .color(theme::err()),
+                );
+                ui.label(
+                    RichText::new("Устройство физически отключено. Настройка параметров и CLI недоступны.")
+                        .small()
+                        .color(theme::sec()),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Включить PWR").color(theme::ok())).clicked() {
+                        if let Some(d) = self.topo.device_mut(id) {
+                            d.powered_on = true;
+                        }
+                        self.dirty = true;
+                        self.log_line(format!("Питание {} включено (PWR ON)", dev.name));
+                    }
+                    if ui.button(RichText::new("Удалить").color(theme::err())).clicked() {
+                        self.delete_selected();
+                    }
+                });
+            });
+            return;
+        }
         let badge = device::service_badge(&dev);
         if !badge.is_empty() {
             ui.label(RichText::new(badge).small().color(theme::ok()));
@@ -3355,10 +3581,12 @@ impl App {
         });
 
         ui.horizontal(|ui| {
-            if ui.button("Консоль").clicked() {
-                self.open_cli(id);
+            if ui.button("Конфигурация").clicked() {
+                self.cli_dev = Some(id);
+                self.bottom_tab = BottomTab::Config;
+                self.settings.show_bottom = true;
             }
-            if ui.button("Удалить").clicked() {
+            if ui.button(RichText::new("Удалить").color(theme::err())).clicked() {
                 self.delete_selected();
             }
         });
@@ -3392,9 +3620,8 @@ impl App {
             ui.add_space(6.0);
             ui.group(|ui| {
                 ui.label(
-                    RichText::new("IP-КОНФИГУРАЦИЯ")
+                    RichText::new("IP-конфигурация")
                         .small()
-                        .strong()
                         .color(theme::muted()),
                 );
                 egui::Grid::new("ipcfg")
@@ -3430,7 +3657,7 @@ impl App {
 
         ui.add_space(8.0);
         ui.separator();
-        ui.label(RichText::new("ПОРТЫ").small().strong().color(theme::muted()));
+        ui.label(RichText::new("Порты").small().color(theme::muted()));
         egui::Grid::new("ports")
             .striped(true)
             .num_columns(4)
@@ -3744,9 +3971,8 @@ impl App {
             ui.add_space(6.0);
             ui.group(|ui| {
                 ui.label(
-                    RichText::new("IP-ТЕЛЕФОНИЯ")
+                    RichText::new("IP-телефония")
                         .small()
-                        .strong()
                         .color(theme::muted()),
                 );
                 egui::Grid::new("voipcfg")
@@ -3935,9 +4161,8 @@ impl App {
             ui.add_space(6.0);
             ui.group(|ui| {
                 ui.label(
-                    RichText::new("IoT-УСТРОЙСТВО")
+                    RichText::new("IoT-устройство")
                         .small()
-                        .strong()
                         .color(theme::muted()),
                 );
                 let what = match dev.kind {
@@ -3963,20 +4188,8 @@ impl App {
             ui.add_space(6.0);
             if ui.button("Открыть программу").clicked() {
                 self.bottom_tab = BottomTab::Program;
+                self.settings.show_bottom = true;
             }
-        }
-
-        ui.add_space(8.0);
-        if ui
-            .button("Открыть устройство (GUI)")
-            .on_hover_text("Physical / Config / Desktop / Services / CLI / Attributes")
-            .clicked()
-        {
-            device::open(self, id);
-        }
-        if ui.button("Открыть конфигурацию").clicked() {
-            self.cli_dev = Some(id);
-            self.bottom_tab = BottomTab::Config;
         }
     }
 
@@ -4061,7 +4274,7 @@ impl App {
             });
     }
 
-    fn config_view(&mut self, ui: &mut Ui) {
+    pub(super) fn config_view(&mut self, ui: &mut Ui) {
         let id = self.cli_dev.or(self.selected);
         let Some(id) = id else {
             ui.label("Выберите устройство, чтобы увидеть конфигурацию.");
@@ -4099,7 +4312,7 @@ impl App {
             });
     }
 
-    fn program_view(&mut self, ui: &mut Ui) {
+    pub(super) fn program_view(&mut self, ui: &mut Ui) {
         let id = self.selected.or(self.cli_dev);
         let Some(id) = id else {
             ui.label("Выберите конечное устройство, чтобы открыть его программу.");
@@ -4148,17 +4361,18 @@ impl App {
             });
         });
         ui.separator();
+        let body_h = ui.available_height().max(90.0);
         ui.columns(2, |cols| {
             egui::ScrollArea::both()
                 .id_salt("prog_edit")
-                .max_height(210.0)
+                .max_height(body_h)
                 .show(&mut cols[0], |ui| {
                     let mut code = dev.program.clone();
                     let resp = ui.add(
                         egui::TextEdit::multiline(&mut code)
                             .code_editor()
                             .desired_width(f32::INFINITY)
-                            .desired_rows(10)
+                            .desired_rows(7)
                             .hint_text("# программа устройства"),
                     );
                     if resp.changed() {
@@ -4170,13 +4384,12 @@ impl App {
                 });
             egui::ScrollArea::vertical()
                 .id_salt("prog_out")
-                .max_height(210.0)
+                .max_height(body_h)
                 .stick_to_bottom(true)
                 .show(&mut cols[1], |ui| {
                     ui.label(
-                        RichText::new("ВЫВОД")
+                        RichText::new("Вывод")
                             .small()
-                            .strong()
                             .color(theme::muted()),
                     );
                     match self.prog_out.get(&id) {
@@ -4204,7 +4417,7 @@ impl App {
         });
     }
 
-    fn log_view(&mut self, ui: &mut Ui) {
+    pub(super) fn log_view(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if ui.button("Очистить").clicked() {
                 self.log.clear();
@@ -4228,7 +4441,7 @@ impl App {
             });
     }
 
-    fn pdu_view(&mut self, ui: &mut Ui) {
+    pub(super) fn pdu_view(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             if ui.button("Очистить").clicked() {
                 self.pdu.clear();
@@ -4236,7 +4449,7 @@ impl App {
                 self.pdu_selected = None;
             }
             if ui.button("Копировать").clicked() {
-                ui.ctx().copy_text(self.pdu.join("\\n"));
+                ui.ctx().copy_text(self.pdu.join("\n"));
             }
             if ui.button("Экспорт TXT…").clicked() {
                 let empty = self.pdu.is_empty();
@@ -4271,8 +4484,9 @@ impl App {
 
         let selected = self.pdu_selected;
         let mut choose = None;
+        let pdu_h = ui.available_height().max(90.0);
         ui.horizontal(|ui| {
-            ui.allocate_ui(Vec2::new((ui.available_width() * 0.46).max(260.0), 170.0), |ui| {
+            ui.allocate_ui(Vec2::new((ui.available_width() * 0.46).max(240.0), pdu_h), |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("pdu_scroll")
                     .auto_shrink([false, false])
@@ -4292,7 +4506,11 @@ impl App {
                     });
             });
             ui.separator();
-            ui.vertical(|ui| {
+            ui.allocate_ui(Vec2::new(ui.available_width().max(160.0), pdu_h), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("pdu_detail_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 if let Some(r) = selected.and_then(|i| self.pdu_records.get(i)).cloned() {
                     ui.label(
                         RichText::new(if r.success { "Успешно" } else { "Ошибка" })
@@ -4333,6 +4551,7 @@ impl App {
                 } else {
                     ui.label(RichText::new("Выберите запись PDU").small().color(theme::muted()));
                 }
+                    });
             });
         });
         if let Some(i) = choose {
@@ -4578,14 +4797,14 @@ impl App {
                     }
                 }
                 let panel = egui::Rect::from_min_size(
-                    prect.left_top() + egui::vec2(16.0, 16.0),
-                    egui::vec2(196.0, 64.0),
+                    prect.left_top() + egui::vec2(14.0, 14.0),
+                    egui::vec2(216.0, 68.0),
                 );
                 p.rect_filled(panel, corner, theme::surface());
                 p.rect_stroke(
                     panel,
                     corner,
-                    egui::Stroke::new(1.0, theme::border()),
+                    egui::Stroke::new(1.0_f32, theme::border()),
                     egui::StrokeKind::Inside,
                 );
                 p.text(
@@ -4596,7 +4815,7 @@ impl App {
                     theme::text(),
                 );
                 p.text(
-                    panel.left_top() + egui::vec2(12.0, 32.0),
+                    panel.left_top() + egui::vec2(12.0, 29.0),
                     Align2::LEFT_TOP,
                     "Настройки применяются сразу",
                     FontId::proportional(11.0),
@@ -4604,17 +4823,46 @@ impl App {
                 );
                 p.rect_filled(
                     egui::Rect::from_min_size(
-                        panel.left_top() + egui::vec2(12.0, 46.0),
-                        egui::vec2(64.0, 12.0),
+                        panel.left_top() + egui::vec2(12.0, 48.0),
+                        egui::vec2(64.0, 10.0),
                     ),
                     egui::CornerRadius::same(4),
                     theme::accent(),
                 );
                 ui.add_space(6.0);
+                let max_grid_h = (ctx.screen_rect().height() - 260.0).clamp(240.0, 480.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_grid_scroll")
+                    .max_height(max_grid_h)
+                    .show(ui, |ui| {
                 egui::Grid::new("appearance")
                     .num_columns(2)
                     .spacing([10.0, 8.0])
                     .show(ui, |ui| {
+                        ui.label("Стиль (unslop)");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.settings.style_preset, 0, "Проект (холст)");
+                            ui.selectable_value(&mut self.settings.style_preset, 2, "ИБ / SOC (зоны)");
+                        });
+                        ui.end_row();
+
+                        ui.label("Стиль терминала (CLI)");
+                        egui::ComboBox::from_id_salt("cli_skin_sel")
+                            .selected_text(match self.settings.cli_skin {
+                                1 => "Windows Terminal (CMD / IOS)",
+                                2 => "Linux Konsole / tmux (bash / IOS)",
+                                3 => "macOS Terminal (zsh / IOS)",
+                                _ => "Cisco IOS / PuTTY Serial",
+                            })
+                            .width(248.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.settings.cli_skin, 0, "Cisco IOS / PuTTY Serial");
+                                ui.selectable_value(&mut self.settings.cli_skin, 1, "Windows Terminal (CMD / IOS)");
+                                ui.selectable_value(&mut self.settings.cli_skin, 2, "Linux Konsole / tmux (bash / IOS)");
+                                ui.selectable_value(&mut self.settings.cli_skin, 3, "macOS Terminal (zsh / IOS)");
+                            });
+                        ui.end_row();
+
                         ui.label("Тема");
                         egui::ComboBox::from_id_salt("theme")
                             .selected_text(match self.settings.theme {
@@ -4632,10 +4880,11 @@ impl App {
                         ui.label("Акцент");
                         ui.horizontal(|ui| {
                             for (i, name) in [
-                                "оранжевый",
-                                "синий",
-                                "зелёный",
-                                "фиолетовый",
+                                "авто",
+                                "кобальт",
+                                "янтарь",
+                                "бирюза",
+                                "изумруд",
                                 "красный",
                             ]
                             .iter()
@@ -4680,15 +4929,17 @@ impl App {
                         ui.label("Подписи");
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut self.settings.labels, "имена");
+                            ui.checkbox(&mut self.settings.label_side, "справа");
                             ui.checkbox(&mut self.settings.show_model, "модель");
                             ui.checkbox(&mut self.settings.show_ip, "IP");
                         });
                         ui.end_row();
 
-                        ui.label("Связи");
+                        ui.label("Связи и зоны");
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.settings.curved_links, "изогнутые");
-                            ui.checkbox(&mut self.settings.ports, "точки портов");
+                            ui.checkbox(&mut self.settings.curved_links, "S-кривые");
+                            ui.checkbox(&mut self.settings.ports, "LED портов");
+                            ui.checkbox(&mut self.settings.show_zones, "зоны ИБ");
                         });
                         ui.end_row();
 
@@ -4779,11 +5030,12 @@ impl App {
 
                         ui.label("Скорость анимации");
                         ui.add(
-                            egui::Slider::new(&mut self.settings.anim_speed, 0.3..=4.0)
+                            egui::Slider::new(&mut self.settings.anim_speed, 0.2..=4.0)
                                 .step_by(0.1)
                                 .suffix("×"),
                         );
                         ui.end_row();
+                    });
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -5020,6 +5272,10 @@ impl App {
             .resizable(true)
             .default_width(520.0)
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("help_dlg_scroll")
+                    .max_height((ctx.screen_rect().height() - 160.0).clamp(260.0, 520.0))
+                    .show(ui, |ui| {
                 ui.label(RichText::new("Горячие клавиши").strong());
                 for s in [
                     "Ctrl+N — новая топология, Ctrl+O — открыть, Ctrl+S — сохранить",
@@ -5068,6 +5324,7 @@ impl App {
                     .small()
                     .color(theme::muted()),
                 );
+                    });
             });
         if !open {
             self.dialog = Dialog::None;
@@ -5100,15 +5357,7 @@ impl eframe::App for App {
         self.shortcuts(ctx);
         self.refresh_background(ctx);
         self.paint_background(ctx);
-        self.top_panel(ctx);
-        self.status_bar(ctx);
-        if self.settings.show_bottom {
-            self.bottom_panel(ctx);
-        }
-        self.palette(ctx);
-        if self.settings.show_inspector {
-            self.inspector(ctx);
-        }
+        shell::top_bar(self, ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(
                 if self.settings.bg_mode == crate::settings::BgMode::Theme {
@@ -5121,6 +5370,12 @@ impl eframe::App for App {
                 self.canvas_rect = ui.max_rect();
                 canvas::show(self, ui);
             });
+        shell::floating_mode_pill(self, ctx);
+        shell::floating_left_rail(self, ctx);
+        shell::floating_bottom_drawer(self, ctx);
+        shell::floating_bottom_dock(self, ctx);
+        shell::floating_right_panel(self, ctx);
+        shell::floating_command_palette(self, ctx);
         self.dialogs(ctx);
         device::show(self, ctx);
         security::draw_security_center(self, ctx);
@@ -5137,6 +5392,27 @@ impl eframe::App for App {
 // ---------------------------------------------------------------------------
 
 pub fn save_dir() -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                let dir = PathBuf::from(xdg).join("nts").join("saves");
+                let _ = std::fs::create_dir_all(&dir);
+                return dir;
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let dir = PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("nts")
+                    .join("saves");
+                let _ = std::fs::create_dir_all(&dir);
+                return dir;
+            }
+        }
+    }
     let base = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|x| x.to_path_buf()))
@@ -5150,22 +5426,57 @@ fn reveal_file(path: &str) {
     if path.trim().is_empty() {
         return;
     }
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path))
-        .spawn();
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let p = std::path::Path::new(path);
+        let target = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or(p)
+        };
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
 }
 
 pub fn desktop_dir() -> PathBuf {
+    #[cfg(windows)]
     if let Ok(home) = std::env::var("USERPROFILE") {
         let d = PathBuf::from(home).join("Desktop");
         if d.exists() {
             return d;
         }
     }
+    #[cfg(not(windows))]
+    {
+        if let Ok(d) = std::env::var("XDG_DESKTOP_DIR") {
+            let p = PathBuf::from(d);
+            if p.exists() {
+                return p;
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            for sub in ["Desktop", "Рабочий стол"] {
+                let d = PathBuf::from(&home).join(sub);
+                if d.exists() {
+                    return d;
+                }
+            }
+            let h = PathBuf::from(home);
+            if h.exists() {
+                return h;
+            }
+        }
+    }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn default_path(title: &str) -> PathBuf {
+pub(super) fn default_path(title: &str) -> PathBuf {
     let safe: String = title
         .chars()
         .map(|c| {

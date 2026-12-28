@@ -1,13 +1,13 @@
 # Maintainer: Net Topology Simulator (NTS) Contributors <https://github.com/PivnoYBito4ek/Net-Topology-Simulator>
 pkgname=nts
-pkgver=1.5.0
+pkgver=2.0.0
 pkgrel=1
-pkgdesc="Net Topology Simulator (NTS) — симулятор сетей с открытым исходным кодом (L2/L3, СЗИ, ИБ, IoT, SNMP)"
+pkgdesc="Net Topology Simulator (NTS) — симулятор сетей с открытым кодом (New GUI, модули, L2/L3, СЗИ, ИБ, IoT, SNMP)"
 arch=('x86_64')
 url="https://github.com/PivnoYBito4ek/Net-Topology-Simulator"
 license=('GPL-3.0-or-later')
 depends=('gtk3' 'libglvnd' 'libxkbcommon' 'wayland' 'libx11' 'libxcursor' 'libxrandr' 'libxi')
-makedepends=('cargo' 'rust' 'pkgconf' 'gtk3' 'git')
+makedepends=('cargo' 'rust' 'pkgconf' 'gtk3')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/PivnoYBito4ek/Net-Topology-Simulator/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
@@ -21,11 +21,15 @@ package() {
   cd "Net-Topology-Simulator-${pkgver}"
   install -Dm755 "target/release/NTS" "$pkgdir/usr/bin/nts"
   install -Dm644 packaging/nts.desktop "$pkgdir/usr/share/applications/nts.desktop"
+  install -Dm644 packaging/nts.xml "$pkgdir/usr/share/mime/packages/nts.xml"
   install -Dm644 assets/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/nts.png"
+  install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/nts.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -dm755 "$pkgdir/usr/share/nts/demos"
-  for f in demo_*.ept; do
-    [ -f "$f" ] && install -Dm644 "$f" "$pkgdir/usr/share/nts/demos/$(basename "$f")"
+  for f in demos/*.ept demo_*.ept; do
+    if [ -f "$f" ]; then
+      install -Dm644 "$f" "$pkgdir/usr/share/nts/demos/$(basename "$f")"
+    fi
   done
 }

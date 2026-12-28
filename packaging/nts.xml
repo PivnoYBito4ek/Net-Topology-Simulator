@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-nts-topology">
+    <comment>Net Topology Simulator topology</comment>
+    <comment xml:lang="ru">Топология Net Topology Simulator (NTS)</comment>
+    <glob pattern="*.ept"/>
+    <icon name="nts"/>
+  </mime-type>
+</mime-info>

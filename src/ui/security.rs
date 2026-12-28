@@ -5,7 +5,7 @@
 
 use crate::model::DevId;
 use crate::security::{self, AttackKind, AttackResult, Severity};
-use egui::{Color32, RichText, ScrollArea};
+use egui::{RichText, ScrollArea};
 
 use super::{theme, App};
 
@@ -42,7 +42,7 @@ pub fn draw_security_center(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let mut open = app.sec_ui.open;
-    egui::Window::new("🛡 Центр безопасности (ИБ) — Security Design")
+    egui::Window::new("Центр безопасности (ИБ) · Security Design")
         .open(&mut open)
         .default_size([860.0, 560.0])
         .resizable(true)
@@ -78,11 +78,11 @@ fn draw_posture_tab(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let score_color = if report.score >= 80 {
-        Color32::from_rgb(76, 196, 120)
+        theme::ok()
     } else if report.score >= 50 {
-        Color32::from_rgb(236, 178, 56)
+        theme::warn()
     } else {
-        Color32::from_rgb(228, 78, 78)
+        theme::err()
     };
 
     ui.horizontal_wrapped(|ui| {
@@ -97,15 +97,15 @@ fn draw_posture_tab(app: &mut App, ui: &mut egui::Ui) {
         ui.separator();
         ui.label(
             RichText::new(format!("Крит.: {}", report.critical_count))
-                .color(Color32::from_rgb(228, 78, 78)),
+                .color(theme::err()),
         );
         ui.label(
             RichText::new(format!("Выс.: {}", report.high_count))
-                .color(Color32::from_rgb(236, 140, 56)),
+                .color(theme::warn()),
         );
         ui.label(
             RichText::new(format!("Средн.: {}", report.medium_count))
-                .color(Color32::from_rgb(236, 198, 68)),
+                .color(theme::accent_ink()),
         );
         ui.label(
             RichText::new(format!("Низк.: {}", report.low_count))
@@ -114,7 +114,7 @@ fn draw_posture_tab(app: &mut App, ui: &mut egui::Ui) {
     });
 
     if !app.sec_ui.status_msg.is_empty() {
-        ui.label(RichText::new(&app.sec_ui.status_msg).color(Color32::from_rgb(76, 196, 120)));
+        ui.label(RichText::new(&app.sec_ui.status_msg).color(theme::ok()));
     }
     ui.add_space(6.0);
 
@@ -137,9 +137,9 @@ fn draw_posture_tab(app: &mut App, ui: &mut egui::Ui) {
                             ui.label(&p.name);
                             ui.label(p.devices_count.to_string());
                             if p.encrypted {
-                                ui.label(RichText::new("Да").color(Color32::from_rgb(76, 196, 120)));
+                                ui.label(RichText::new("Да").color(theme::ok()));
                             } else {
-                                ui.label(RichText::new("Открытый").color(Color32::from_rgb(236, 140, 56)));
+                                ui.label(RichText::new("Открытый").color(theme::warn()));
                             }
                             ui.label(&p.status_note);
                             ui.end_row();
@@ -156,15 +156,15 @@ fn draw_posture_tab(app: &mut App, ui: &mut egui::Ui) {
         if report.findings.is_empty() {
             ui.label(
                 RichText::new("Критических замечаний не обнаружено — конфигурация соответствует рекомендациям ИБ.")
-                    .color(Color32::from_rgb(76, 196, 120)),
+                    .color(theme::ok()),
             );
         }
         let mut pending_fix = None;
         for f in &report.findings {
             let col = match f.severity {
-                Severity::Critical => Color32::from_rgb(228, 78, 78),
-                Severity::High => Color32::from_rgb(236, 140, 56),
-                Severity::Medium => Color32::from_rgb(236, 198, 68),
+                Severity::Critical => theme::err(),
+                Severity::High => theme::warn(),
+                Severity::Medium => theme::accent_ink(),
                 Severity::Low => theme::muted(),
             };
             ui.group(|ui| {
@@ -253,10 +253,10 @@ fn draw_analytics_tab(app: &mut App, ui: &mut egui::Ui) {
                             None => f.proto.clone(),
                         });
                         let col = match f.action.as_str() {
-                            "AttackSuccess" => Color32::from_rgb(228, 78, 78),
-                            "AttackBlocked" | "Deny" => Color32::from_rgb(236, 178, 56),
-                            "Encrypt" => Color32::from_rgb(138, 120, 232),
-                            _ => Color32::from_rgb(76, 196, 120),
+                            "AttackSuccess" => theme::err(),
+                            "AttackBlocked" | "Deny" => theme::warn(),
+                            "Encrypt" => theme::accent_ink(),
+                            _ => theme::ok(),
                         };
                         ui.label(RichText::new(&f.action).color(col));
                         ui.label(f.hops.to_string());
@@ -323,7 +323,7 @@ fn draw_attack_tab(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
 
-        if ui.button("▶ Запустить атаку").clicked() {
+        if ui.button("Запустить атаку").clicked() {
             if let (Some(a), Some(t)) = (app.sec_ui.attacker, app.sec_ui.target) {
                 let res = security::simulate_attack(&mut app.topo, a, t, app.sec_ui.attack_kind);
                 app.log_line(format!("[АТАКА] {}", res.summary));
@@ -334,17 +334,13 @@ fn draw_attack_tab(app: &mut App, ui: &mut egui::Ui) {
 
     if let Some(res) = &app.sec_ui.last_attack {
         ui.add_space(6.0);
-        let col = if res.blocked {
-            Color32::from_rgb(76, 196, 120)
-        } else {
-            Color32::from_rgb(228, 78, 78)
-        };
+        let col = if res.blocked { theme::ok() } else { theme::err() };
         ui.group(|ui| {
             ui.label(
                 RichText::new(if res.blocked {
-                    format!("🛡 ЗАБЛОКИРОВАНО ({})", res.blocker)
+                    format!("Заблокировано ({})", res.blocker)
                 } else {
-                    "⚠ АТАКА УСПЕШНА — ЗАЩИТА НЕ СРАБОТАЛА".to_string()
+                    "Атака успешна — защита не сработала".to_string()
                 })
                 .strong()
                 .color(col),
@@ -378,11 +374,7 @@ fn draw_attack_tab(app: &mut App, ui: &mut egui::Ui) {
                     ui.end_row();
                     for ev in app.topo.siem_events.iter().rev().take(100) {
                         ui.label(ev.id.to_string());
-                        let scol = if ev.blocked {
-                            Color32::from_rgb(76, 196, 120)
-                        } else {
-                            Color32::from_rgb(228, 78, 78)
-                        };
+                        let scol = if ev.blocked { theme::ok() } else { theme::err() };
                         ui.label(RichText::new(&ev.severity).color(scol));
                         ui.label(format!("{} → {}", ev.source_dev, ev.target_dev));
                         ui.label(&ev.category);

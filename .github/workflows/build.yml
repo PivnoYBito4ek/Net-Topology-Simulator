@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  VERSION: "2.0.0"
+  RELEASE: "1"
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -17,47 +21,70 @@ jobs:
         run: cargo build --release --locked
       - name: Test (Windows)
         run: cargo test --release --locked
+      - name: Build Windows Installer (NTS-Setup.exe)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install -y innosetup }
+          & $iscc "/DMyAppVersion=${env:VERSION}" packaging\nts-setup.iss
+          ls dist-win\
       - uses: actions/upload-artifact@v4
         with:
           name: NTS-windows-x64
-          path: target/release/NTS.exe
+          path: |
+            target/release/NTS.exe
+            dist-win/NTS-Setup.exe
 
-  linux:
-    runs-on: ubuntu-latest
+  linux-deb-appimage:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install native dependencies (GTK3, OpenGL, Wayland/X11 for winit/egui)
+      - name: Install native dependencies (GTK3, OpenGL, Wayland/X11)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libglib2.0-dev libcairo2-dev libpango1.0-dev libatk1.0-dev libgdk-pixbuf-2.0-dev libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev libwayland-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+          sudo apt-get install -y \
+            libgtk-3-dev libglib2.0-dev libcairo2-dev libpango1.0-dev \
+            libatk1.0-dev libgdk-pixbuf-2.0-dev libxkbcommon-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libwayland-dev \
+            libxcursor-dev libxrandr-dev libxi-dev pkg-config \
+            dpkg-dev squashfs-tools file curl
       - uses: dtolnay/rust-toolchain@stable
       - name: Build (Linux)
         run: cargo build --release --locked
       - name: Test (Linux)
         run: cargo test --release --locked
-      - name: Package tarball (portable Linux)
+      - name: Build .deb, portable .tar.gz, and universal .AppImage
         run: |
           set -euo pipefail
-          mkdir -p dist/usr/bin dist/usr/share/applications dist/usr/share/icons/hicolor/512x512/apps dist/usr/share/doc/nts
-          install -m0755 target/release/NTS dist/usr/bin/nts
-          install -m0644 packaging/nts.desktop dist/usr/share/applications/nts.desktop
-          install -m0644 assets/icon.png dist/usr/share/icons/hicolor/512x512/apps/nts.png
-          install -m0644 README.md LICENSE dist/usr/share/doc/nts/
-          tar -czf nts-linux-x64.tar.gz -C dist .
-      - name: Build .deb package (Debian/Ubuntu)
-        run: bash packaging/build-deb.sh target/release/NTS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NTS-linux-x64
-          path: target/release/NTS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NTS-linux-packages
-          path: |
-            nts-linux-x64.tar.gz
-            nts_*.deb
+          mkdir -p dist-linux
+          cp target/release/NTS dist-linux/nts
+          chmod +x dist-linux/nts
 
-  fedora:
+          # .deb (Debian/Ubuntu/Mint)
+          VERSION="${VERSION}" bash packaging/build-deb.sh target/release/NTS "dist-linux/nts_${VERSION}_amd64.deb"
+
+          # Portable .tar.gz
+          STAGE="$(mktemp -d)"
+          mkdir -p "${STAGE}/nts-${VERSION}-linux-x86_64/demos"
+          cp target/release/NTS "${STAGE}/nts-${VERSION}-linux-x86_64/nts"
+          cp assets/icon.png assets/icon.svg packaging/nts.desktop packaging/nts.xml LICENSE README.md "${STAGE}/nts-${VERSION}-linux-x86_64/"
+          for f in demos/*.ept demo_*.ept; do
+            [ -f "$f" ] && cp "$f" "${STAGE}/nts-${VERSION}-linux-x86_64/demos/"
+          done
+          tar -czf "dist-linux/nts-${VERSION}-linux-x86_64.tar.gz" -C "${STAGE}" "nts-${VERSION}-linux-x86_64"
+          rm -rf "${STAGE}"
+
+          # Universal .AppImage
+          VERSION="${VERSION}" bash packaging/build-appimage.sh target/release/NTS "dist-linux/NTS-${VERSION}-x86_64.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NTS-linux-deb-appimage
+          path: |
+            dist-linux/nts_*.deb
+            dist-linux/nts-*-linux-x86_64.tar.gz
+            dist-linux/NTS-*-x86_64.AppImage
+
+  fedora-rpm:
     runs-on: ubuntu-latest
     container: fedora:41
     steps:
@@ -65,53 +92,51 @@ jobs:
       - name: Install dependencies (Fedora)
         run: |
           set -euo pipefail
-          dnf install -y cargo rust gtk3-devel glib2-devel cairo-devel pango-devel atk-devel gdk-pixbuf2-devel libxkbcommon-devel mesa-libGL-devel mesa-libEGL-devel wayland-devel libXcursor-devel libXrandr-devel libXi-devel pkgconf-pkg-config gcc tar gzip rpm-build git
-      - name: Build (Fedora)
-        run: cargo build --release --locked
-      - name: Test (Fedora)
-        run: cargo test --release --locked
+          dnf install -y \
+            cargo rust gtk3-devel glib2-devel cairo-devel pango-devel \
+            atk-devel gdk-pixbuf2-devel libxkbcommon-devel mesa-libGL-devel \
+            mesa-libEGL-devel wayland-devel libXcursor-devel libXrandr-devel \
+            libXi-devel pkgconf-pkg-config gcc tar gzip rpm-build git
+      - name: Build & Test (Fedora)
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
       - name: Build RPM
         run: |
           set -euo pipefail
-          tar --exclude=.git --exclude=target -czf /tmp/Net-Packet-Tracer-1.4.8.tar.gz --transform 's,^,Net-Packet-Tracer-1.4.8/,' .
-          mkdir -p "$HOME/rpmbuild/SOURCES" "$HOME/rpmbuild/SPECS" "$HOME/rpmbuild/BUILD" "$HOME/rpmbuild/RPMS"
-          cp /tmp/Net-Packet-Tracer-1.4.8.tar.gz "$HOME/rpmbuild/SOURCES/nts-1.4.8.tar.gz"
+          mkdir -p dist-linux "$HOME/rpmbuild"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          tar --exclude=.git --exclude=target --exclude=dist-linux \
+            -czf "$HOME/rpmbuild/SOURCES/nts-${VERSION}.tar.gz" \
+            --transform "s,^\.,nts-${VERSION}," .
           cp packaging/nts.spec "$HOME/rpmbuild/SPECS/"
           rpmbuild -bb "$HOME/rpmbuild/SPECS/nts.spec" --define "_topdir $HOME/rpmbuild"
-          find "$HOME/rpmbuild/RPMS" -name '*.rpm' -print
+          cp "$HOME/rpmbuild/RPMS/x86_64/"*.rpm dist-linux/
+          ls -lh dist-linux/*.rpm
       - uses: actions/upload-artifact@v4
         with:
           name: NTS-fedora-rpm
-          path: |
-            ~/rpmbuild/RPMS/**/*.rpm
+          path: dist-linux/*.rpm
 
-  arch:
+  arch-pkg:
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
       - uses: actions/checkout@v4
-      - name: Install dependencies (Arch pacman)
+      - name: Install dependencies (Arch)
         run: |
           set -euo pipefail
-          pacman -Syu --noconfirm --needed cargo gtk3 libgl mesa libxkbcommon wayland pkgconf git
-      - name: Build (Arch)
-        run: cargo build --release --locked
-      - name: Test (Arch)
-        run: cargo test --release --locked
+          pacman -Syu --noconfirm --needed \
+            rust cargo gtk3 libglvnd libxkbcommon wayland libx11 libxcursor libxrandr libxi pkgconf git
+      - name: Build & Package .pkg.tar.zst (Arch)
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          chown -R builder:builder .
+          su - builder -c "cd '$PWD' && cargo build --release --locked && cargo test --release --locked && bash packaging/build-arch.sh target/release/NTS"
       - uses: actions/upload-artifact@v4
         with:
-          name: NTS-arch-x64
-          path: target/release/NTS
-
-  nix:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: DeterminateSystems/nix-installer-action@main
-      - name: Build with Nix flake
-        run: nix build .#default --print-build-logs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: NTS-nixos-x64
-          path: result/bin/NTS
+          name: NTS-arch-pkg
+          path: |
+            dist-linux/*.pkg.tar.zst
+            packaging/PKGBUILD
+            packaging/.SRCINFO

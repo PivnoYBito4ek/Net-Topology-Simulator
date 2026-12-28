@@ -225,6 +225,8 @@ pub struct CliSession {
     pub hist_pos: usize,
     pub scroll_end: bool,
     pub queued_sim_ping: Option<(Ipv4Addr, u32)>,
+    pub more_queue: std::collections::VecDeque<TermLine>,
+    pub ssh_target: Option<DevId>,
 }
 
 impl CliSession {
@@ -242,18 +244,48 @@ impl CliSession {
             hist_pos: 0,
             scroll_end: true,
             queued_sim_ping: None,
+            more_queue: std::collections::VecDeque::new(),
+            ssh_target: None,
         };
         if let Some(d) = topo.device(dev) {
-            s.push(
-                LineKind::Info,
-                format!("{} — {}", d.model(), d.version_line()),
-            );
-            s.push(
-                LineKind::Info,
-                "Введите help или ? для списка команд.".to_string(),
-            );
+            if d.kind.category() == Category::EndDevices {
+                s.push(
+                    LineKind::Info,
+                    format!("NTS Host {} ({}) · ipconfig / ip a / ping / tracert / ssh <ip>", d.name, d.model()),
+                );
+            } else {
+                s.push(
+                    LineKind::Info,
+                    format!("{} — {}", d.model(), d.version_line()),
+                );
+                s.push(
+                    LineKind::Info,
+                    "Нажмите ? (без Enter) для справки, TAB — автодополнение, Ctrl+Z — end.".to_string(),
+                );
+            }
         }
         s
+    }
+
+    /// Промпт с учётом выбранного скина CLI (0=Cisco, 1=Windows, 2=Linux, 3=macOS).
+    pub fn os_prompt(&self, topo: &Topology, skin: u8) -> String {
+        let is_end = topo
+            .device(self.dev)
+            .map(|d| d.kind.category() == Category::EndDevices)
+            .unwrap_or(false);
+        if is_end && self.mode == Mode::User {
+            let host = topo
+                .device(self.dev)
+                .map(|d| d.name.to_lowercase().replace(' ', "-"))
+                .unwrap_or_else(|| "pc".to_string());
+            return match skin {
+                1 => "C:\\Users\\Admin>".to_string(),
+                2 => format!("admin@{host}:~$"),
+                3 => format!("{host}:~ admin%"),
+                _ => "C:\\>".to_string(),
+            };
+        }
+        self.prompt(topo)
     }
 
     pub fn prompt(&self, topo: &Topology) -> String {
@@ -346,15 +378,60 @@ impl CliSession {
     // -----------------------------------------------------------------------
 
     pub fn execute(&mut self, topo: &mut Topology, raw: &str) {
+        self.execute_with_skin(topo, raw, 0, false);
+    }
+
+    /// Выполнение команды с учётом скина ОС (промпт, ipconfig/ip a/ssh/clear) и постраничного --More--.
+    pub fn execute_with_skin(&mut self, topo: &mut Topology, raw: &str, skin: u8, paging: bool) {
+        if !topo.device(self.dev).map(|d| d.powered_on).unwrap_or(false) {
+            self.input.clear();
+            self.push(
+                LineKind::Error,
+                "% Устройство выключено (PWR OFF) — консоль CLI недоступна".to_string(),
+            );
+            return;
+        }
         let line = raw.trim().to_string();
         if line.is_empty() {
             return;
         }
-        let prompt = self.prompt(topo);
+        let prompt = self.os_prompt(topo, skin);
         self.push(LineKind::Command, format!("{prompt} {line}"));
         self.input.clear();
         self.history.push(line.clone());
         self.hist_pos = self.history.len();
+        self.more_queue.clear();
+
+        let before_len = self.output.len();
+
+        // Универсальные команды терминалов ОС (Windows / Linux / macOS) и Cisco
+        let low = line.to_ascii_lowercase();
+        if low == "clear" || low == "cls" {
+            self.output.clear();
+            self.more_queue.clear();
+            return;
+        }
+        if low == "ipconfig" || low == "ipconfig /all" || low == "ifconfig" || low == "ip a" || low == "ip addr" {
+            self.cmd_os_ip_info(topo, low.starts_with("ipconfig") || skin == 1);
+            self.apply_paging(before_len, paging);
+            return;
+        }
+        if low == "arp -a" || low == "arp" {
+            let txt = show_arp(topo, self.dev);
+            self.push(LineKind::Normal, txt);
+            self.apply_paging(before_len, paging);
+            return;
+        }
+        if let Some(rest) = low.strip_prefix("tracert ") {
+            let alias = format!("traceroute {}", rest.trim());
+            self.execute_tokens(topo, &alias);
+            self.apply_paging(before_len, paging);
+            return;
+        }
+        if low == "ssh" || low.starts_with("ssh ") {
+            self.cmd_ssh(topo, &line);
+            return;
+        }
 
         // do <команда> из режима конфигурации
         if self.mode != Mode::User && self.mode != Mode::Priv {
@@ -363,10 +440,97 @@ impl CliSession {
                 self.mode = Mode::Priv;
                 self.execute_tokens(topo, rest.trim());
                 self.mode = saved;
+                self.apply_paging(before_len, paging);
                 return;
             }
         }
         self.execute_tokens(topo, &line);
+        self.apply_paging(before_len, paging);
+    }
+
+    fn apply_paging(&mut self, before_len: usize, paging: bool) {
+        const PAGE_LIMIT: usize = 20;
+        if !paging || self.output.len() <= before_len + PAGE_LIMIT {
+            return;
+        }
+        let split_at = before_len + PAGE_LIMIT;
+        let rest: Vec<TermLine> = self.output.drain(split_at..).collect();
+        self.more_queue.extend(rest);
+    }
+
+    pub fn advance_more(&mut self, lines: usize) {
+        for _ in 0..lines {
+            if let Some(l) = self.more_queue.pop_front() {
+                self.output.push(l);
+            } else {
+                break;
+            }
+        }
+        self.scroll_end = true;
+    }
+
+    fn cmd_os_ip_info(&mut self, topo: &Topology, windows_fmt: bool) {
+        let Some(d) = topo.device(self.dev) else {
+            return;
+        };
+        if windows_fmt {
+            self.push(LineKind::Info, format!("Windows IP Configuration — {}", d.name));
+            for p in &d.ports {
+                let state = if p.enabled { "up" } else { "down" };
+                let ip = p.ip.map(|n| n.addr.to_string()).unwrap_or_else(|| "не назначен".into());
+                let mask = p.ip.map(|n| n.mask().to_string()).unwrap_or_else(|| "—".into());
+                self.push(LineKind::Normal, format!("Ethernet adapter {} ({state}):", p.name));
+                self.push(LineKind::Normal, format!("   Physical Address. . . . . : {}", p.mac));
+                self.push(LineKind::Normal, format!("   IPv4 Address. . . . . . . : {ip}"));
+                self.push(LineKind::Normal, format!("   Subnet Mask . . . . . . . : {mask}"));
+            }
+            if let Some(gw) = d.gateway {
+                self.push(LineKind::Normal, format!("   Default Gateway . . . . . : {gw}"));
+            }
+            if let Some(dns) = d.dns {
+                self.push(LineKind::Normal, format!("   DNS Servers . . . . . . . : {dns}"));
+            }
+        } else {
+            for (idx, p) in d.ports.iter().enumerate() {
+                let st = if p.enabled { "UP" } else { "DOWN" };
+                self.push(LineKind::Normal, format!("{}: {}: <BROADCAST,MULTICAST,{st}> state {st}", idx + 1, p.name));
+                self.push(LineKind::Normal, format!("    link/ether {}", p.mac));
+                if let Some(n) = p.ip {
+                    self.push(LineKind::Normal, format!("    inet {}/{} scope global {}", n.addr, n.prefix, p.name));
+                }
+            }
+            if let Some(gw) = d.gateway {
+                self.push(LineKind::Normal, format!("    default via {gw}"));
+            }
+            if let Some(dns) = d.dns {
+                self.push(LineKind::Normal, format!("    nameserver {dns}"));
+            }
+        }
+    }
+
+    fn cmd_ssh(&mut self, topo: &Topology, line: &str) {
+        let target_tok = line.split_whitespace().nth(1).unwrap_or("");
+        let host_part = target_tok.rsplit('@').next().unwrap_or(target_tok);
+        let Ok(ip) = host_part.parse::<Ipv4Addr>() else {
+            self.err("Синтаксис: ssh [user@]<ip-адрес>");
+            return;
+        };
+        let res = engine::simulate_ping(topo, self.dev, ip, None);
+        if !res.success {
+            self.err(format!("ssh: connect to host {ip} port 22: {}", res.message));
+            return;
+        }
+        let Some(target_id) = engine::device_by_ip(topo, ip) else {
+            self.err(format!("ssh: узел {ip} не найден в топологии"));
+            return;
+        };
+        let tname = topo
+            .device(target_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| ip.to_string());
+        self.ok(format!("Connecting to {ip}:22 ({tname}) ... OK"));
+        self.info(format!("Открыта SSH-сессия на {tname}."));
+        self.ssh_target = Some(target_id);
     }
 
     fn execute_tokens(&mut self, topo: &mut Topology, line: &str) {
@@ -2027,7 +2191,7 @@ impl CliSession {
 
     fn wifi_device(&mut self, topo: &mut Topology, dev_id: DevId) -> bool {
         match topo.device(dev_id) {
-            Some(d) if d.kind.has_wireless() => true,
+            Some(d) if d.has_wireless() => true,
             Some(d) => {
                 self.err(format!("{} не поддерживает Wi-Fi", d.model()));
                 false
@@ -3551,7 +3715,7 @@ pub fn show_wireless(topo: &Topology, dev_id: DevId) -> String {
     let Some(d) = topo.device(dev_id) else {
         return String::new();
     };
-    if !d.kind.has_wireless() {
+    if !d.has_wireless() {
         return format!("{} не поддерживает Wi-Fi\n", d.model());
     }
     let w = &d.wireless;

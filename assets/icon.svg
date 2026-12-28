@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1C1F26"/>
+      <stop offset="100%" stop-color="#111318"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F59B4C"/>
+      <stop offset="100%" stop-color="#D97228"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer squircle chassis -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)" stroke="#2F3542" stroke-width="8"/>
+  <!-- Subtle inner top highlight -->
+  <path d="M 132 32 H 380" stroke="#3F4758" stroke-width="3" stroke-linecap="round" opacity="0.65"/>
+  <!-- Precision Spatial Canvas dot grid (3x3 faint dots) -->
+  <g fill="#3A4150" opacity="0.55">
+    <circle cx="116" cy="124" r="4"/><circle cx="256" cy="124" r="4"/><circle cx="396" cy="124" r="4"/>
+    <circle cx="116" cy="388" r="4"/><circle cx="256" cy="388" r="4"/><circle cx="396" cy="388" r="4"/>
+  </g>
+  <!-- Top-right hardware status LED (Emerald Link OK) -->
+  <circle cx="404" cy="108" r="14" fill="#2ECC71"/>
+  <circle cx="404" cy="108" r="22" fill="#2ECC71" opacity="0.18"/>
+  <!-- Horizontal topology routing bus -->
+  <line x1="112" y1="256" x2="400" y2="256" stroke="#363D4D" stroke-width="10" stroke-linecap="round"/>
+  <!-- 5-bar precision Signal Wave (BrandWave) -->
+  <rect x="116" y="206" width="28" height="100" rx="14" fill="#E6E9EF"/>
+  <rect x="178" y="158" width="30" height="196" rx="15" fill="url(#amber)"/>
+  <rect x="241" y="114" width="30" height="284" rx="15" fill="url(#amber)"/>
+  <rect x="304" y="158" width="30" height="196" rx="15" fill="url(#amber)"/>
+  <rect x="368" y="206" width="28" height="100" rx="14" fill="#E6E9EF"/>
+  <!-- Precision node rings on bus -->
+  <circle cx="130" cy="256" r="9" fill="#14161B"/>
+  <circle cx="256" cy="256" r="11" fill="#14161B"/>
+  <circle cx="382" cy="256" r="9" fill="#14161B"/>
+</svg>

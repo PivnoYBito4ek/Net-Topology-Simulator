@@ -481,7 +481,7 @@ pub fn save(topo: &Topology) -> String {
                 enc2(&d.nat.outside)
             ));
         }
-        if d.kind.has_wireless() {
+        if d.has_wireless() {
             out.push_str(&format!(
                 "WIFI|{}|{}|{}|{}|{}|{}|{}|{}\n",
                 d.id,
@@ -493,6 +493,19 @@ pub fn save(topo: &Topology) -> String {
                 if d.wireless.hidden { 1 } else { 0 },
                 enc2(&d.wireless.mode)
             ));
+        }
+        if !d.powered_on {
+            out.push_str(&format!("PWR|{}|0\n", d.id));
+        }
+        for (si, slot) in d.module_slots.iter().enumerate() {
+            if let Some(m) = slot.module {
+                let pnames = if slot.port_names.is_empty() {
+                    "-".to_string()
+                } else {
+                    slot.port_names.iter().map(|s| enc2(s)).collect::<Vec<_>>().join(";")
+                };
+                out.push_str(&format!("MOD|{}|{}|{}|{}\n", d.id, si, m.key(), pnames));
+            }
         }
         if d.kind.is_iot() || d.kind.is_iot_gateway() {
             if d.iot.server.is_some()
@@ -1049,6 +1062,26 @@ pub fn load(text: &str) -> Result<Topology, String> {
                     dev.iot.thing = dec(f[6]);
                     if let Some(cm) = f.get(7) {
                         dev.iot.crypto_mode = IotCryptoMode::from_key(cm);
+                    }
+                }
+            }
+            "PWR" => {
+                let dev_id: DevId = f[1].parse().unwrap_or(0);
+                if let Some(dev) = topo.devices.get_mut(&dev_id) {
+                    dev.powered_on = f.get(2).map(|v| *v != "0").unwrap_or(true);
+                }
+            }
+            "MOD" => {
+                let dev_id: DevId = f[1].parse().unwrap_or(0);
+                let slot_idx: usize = f.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+                let m = f.get(3).and_then(|k| HardwareModule::from_key(k));
+                if let (Some(dev), Some(module)) = (topo.devices.get_mut(&dev_id), m) {
+                    if let Some(slot) = dev.module_slots.get_mut(slot_idx) {
+                        slot.module = Some(module);
+                        let pnames = f.get(4).copied().unwrap_or("-");
+                        if pnames != "-" && !pnames.is_empty() {
+                            slot.port_names = pnames.split(';').map(dec2).collect();
+                        }
                     }
                 }
             }

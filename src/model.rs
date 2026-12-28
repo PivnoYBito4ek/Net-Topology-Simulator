@@ -1917,6 +1917,274 @@ impl Default for IotCfg {
     }
 }
 
+/// Аппаратный модуль расширения (в стиле Cisco HWIC / NIM / NM / WMP / СКЗИ).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum HardwareModule {
+    /// NIM-2GE-CU: 2× GigabitEthernet (RJ-45 медь).
+    Nim2Ge,
+    /// HWIC-4ESW: 4× FastEthernet коммутационных порта (RJ-45 медь).
+    Hwic4Esw,
+    /// NM-ES2-8: 8× FastEthernet коммутационных портов (RJ-45 медь).
+    Nm8Esw,
+    /// HWIC-4POE: 4× FastEthernet PoE+ порта питания (для IP-телефонов, AP, IoT).
+    Hwic4Poe,
+    /// NM-2SFP-FIBER: 2× оптических SFP 1G порта.
+    Sfp2G,
+    /// NM-2SFPP-10G: 2× оптических SFP+ 10G аплинка.
+    SfpPlus10G,
+    /// WMP300N: беспроводной Wi-Fi 802.11ac/ax адаптер (wlan).
+    Wmp300n,
+    /// NIM-WIFI6-AP: двухдиапазонный модуль точки доступа Wi-Fi 6 (WPA3).
+    Wifi6Ap,
+    /// EHWIC-4G-LTE: сотовый WAN-модем 4G/LTE (резервный канал).
+    Lte4gWan,
+    /// WIC-2T: 2× последовательных WAN-порта (Serial).
+    Wic2T,
+    /// NIM-MGMT-GE: выделенный порт управления Out-of-Band (Mgmt).
+    MgmtOobGe,
+    /// VIC2-2FXS: 2× аналоговых голосовых порта VoIP/FXS.
+    Vic2Fxs,
+    /// IPS-NM-100: аппаратный модуль СОВ/IPS (inline-блокировка вторжений).
+    IdsSensor,
+    /// SKZI-GOST-M: аппаратный модуль СКЗИ ГОСТ «Кузнечик» (КС2) + защищённый SFP.
+    GostSkzi,
+    /// WIC-COVER: заглушка пустого слота (без портов).
+    CoverPlate,
+}
+
+impl HardwareModule {
+    pub const ALL: [HardwareModule; 15] = [
+        HardwareModule::Nim2Ge,
+        HardwareModule::Hwic4Esw,
+        HardwareModule::Nm8Esw,
+        HardwareModule::Hwic4Poe,
+        HardwareModule::Sfp2G,
+        HardwareModule::SfpPlus10G,
+        HardwareModule::Wmp300n,
+        HardwareModule::Wifi6Ap,
+        HardwareModule::Lte4gWan,
+        HardwareModule::Wic2T,
+        HardwareModule::MgmtOobGe,
+        HardwareModule::Vic2Fxs,
+        HardwareModule::IdsSensor,
+        HardwareModule::GostSkzi,
+        HardwareModule::CoverPlate,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            HardwareModule::Nim2Ge => "nim-2ge",
+            HardwareModule::Hwic4Esw => "hwic-4esw",
+            HardwareModule::Nm8Esw => "nm-es2-8",
+            HardwareModule::Hwic4Poe => "hwic-4poe",
+            HardwareModule::Sfp2G => "nm-2sfp",
+            HardwareModule::SfpPlus10G => "nm-2sfpp-10g",
+            HardwareModule::Wmp300n => "wmp300n",
+            HardwareModule::Wifi6Ap => "nim-wifi6-ap",
+            HardwareModule::Lte4gWan => "ehwic-4g-lte",
+            HardwareModule::Wic2T => "wic-2t",
+            HardwareModule::MgmtOobGe => "nim-mgmt-ge",
+            HardwareModule::Vic2Fxs => "vic2-2fxs",
+            HardwareModule::IdsSensor => "ips-nm-100",
+            HardwareModule::GostSkzi => "skzi-gost",
+            HardwareModule::CoverPlate => "wic-cover",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nim-2ge" => Some(HardwareModule::Nim2Ge),
+            "hwic-4esw" => Some(HardwareModule::Hwic4Esw),
+            "nm-es2-8" => Some(HardwareModule::Nm8Esw),
+            "hwic-4poe" => Some(HardwareModule::Hwic4Poe),
+            "nm-2sfp" => Some(HardwareModule::Sfp2G),
+            "nm-2sfpp-10g" => Some(HardwareModule::SfpPlus10G),
+            "wmp300n" => Some(HardwareModule::Wmp300n),
+            "nim-wifi6-ap" => Some(HardwareModule::Wifi6Ap),
+            "ehwic-4g-lte" => Some(HardwareModule::Lte4gWan),
+            "wic-2t" => Some(HardwareModule::Wic2T),
+            "nim-mgmt-ge" => Some(HardwareModule::MgmtOobGe),
+            "vic2-2fxs" => Some(HardwareModule::Vic2Fxs),
+            "ips-nm-100" => Some(HardwareModule::IdsSensor),
+            "skzi-gost" => Some(HardwareModule::GostSkzi),
+            "wic-cover" => Some(HardwareModule::CoverPlate),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            HardwareModule::Nim2Ge => "NIM-2GE-CU",
+            HardwareModule::Hwic4Esw => "HWIC-4ESW",
+            HardwareModule::Nm8Esw => "NM-ES2-8",
+            HardwareModule::Hwic4Poe => "HWIC-4POE",
+            HardwareModule::Sfp2G => "NM-2SFP-FIBER",
+            HardwareModule::SfpPlus10G => "NM-2SFPP-10G",
+            HardwareModule::Wmp300n => "WMP300N",
+            HardwareModule::Wifi6Ap => "NIM-WIFI6-AP",
+            HardwareModule::Lte4gWan => "EHWIC-4G-LTE",
+            HardwareModule::Wic2T => "WIC-2T",
+            HardwareModule::MgmtOobGe => "NIM-MGMT-GE",
+            HardwareModule::Vic2Fxs => "VIC2-2FXS",
+            HardwareModule::IdsSensor => "IPS-NM-100",
+            HardwareModule::GostSkzi => "SKZI-GOST-M",
+            HardwareModule::CoverPlate => "WIC-COVER",
+        }
+    }
+
+    pub fn title_ru(self) -> &'static str {
+        match self {
+            HardwareModule::Nim2Ge => "2× GigabitEthernet (медь)",
+            HardwareModule::Hwic4Esw => "4× FastEthernet Switchport",
+            HardwareModule::Nm8Esw => "8× FastEthernet Switch (NM)",
+            HardwareModule::Hwic4Poe => "4× PoE+ порта питания",
+            HardwareModule::Sfp2G => "2× SFP 1G Optical (оптика)",
+            HardwareModule::SfpPlus10G => "2× 10G SFP+ аплинк",
+            HardwareModule::Wmp300n => "Wi-Fi 802.11ac/ax адаптер",
+            HardwareModule::Wifi6Ap => "Wi-Fi 6 точка доступа (WPA3)",
+            HardwareModule::Lte4gWan => "Сотовый WAN-модем 4G/LTE",
+            HardwareModule::Wic2T => "2× Serial WAN интерфейс",
+            HardwareModule::MgmtOobGe => "Порт управления OOB Mgmt",
+            HardwareModule::Vic2Fxs => "2× голосовых порта VoIP/FXS",
+            HardwareModule::IdsSensor => "Аппаратный сенсор СОВ/IPS",
+            HardwareModule::GostSkzi => "Модуль СКЗИ ГОСТ (КС2) + SFP",
+            HardwareModule::CoverPlate => "Заглушка слота (WIC-COVER)",
+        }
+    }
+
+    pub fn description_ru(self) -> &'static str {
+        match self {
+            HardwareModule::Nim2Ge => {
+                "Добавляет два гигабитных медных RJ-45 интерфейса для подключения к LAN/WAN или магистрали."
+            }
+            HardwareModule::Hwic4Esw => {
+                "Четырёхпортовый коммутационный модуль (Access/Trunk VLAN) для расширения портов маршрутизатора или коммутатора."
+            }
+            HardwareModule::Nm8Esw => {
+                "Восьмипортовый модуль коммутации (NM-ES2-8) с поддержкой 802.1Q VLAN для плотного подключения рабочих станций."
+            }
+            HardwareModule::Hwic4Poe => {
+                "Четыре медных порта с поддержкой питания PoE+ (802.3at) для IP-телефонов, точек доступа Wi-Fi и IoT-камер."
+            }
+            HardwareModule::Sfp2G => {
+                "Два оптических слота SFP 1000BASE-X для высокоскоростных оптоволоконных каналов."
+            }
+            HardwareModule::SfpPlus10G => {
+                "Два 10-гигабитных оптических аплинка SFP+ (teX/0/0..1) для магистральных соединений между ядром и серверами."
+            }
+            HardwareModule::Wmp300n => {
+                "Беспроводной модуль Wi-Fi (интерфейс wlan0). Открывает вкладку Wi-Fi и позволяет подключаться к точкам доступа."
+            }
+            HardwareModule::Wifi6Ap => {
+                "Двухдиапазонный модуль точки доступа Wi-Fi 6 (802.11ax, WPA3). Превращает маршрутизатор в беспроводную точку доступа."
+            }
+            HardwareModule::Lte4gWan => {
+                "Резервный сотовый WAN-модуль 4G/LTE (cellX/0) для отказоустойчивого подключения удалённых филиалов."
+            }
+            HardwareModule::Wic2T => {
+                "Два последовательных WAN-порта Serial (seX/0, seX/1) для выделенных межофисных каналов."
+            }
+            HardwareModule::MgmtOobGe => {
+                "Выделенный гигабитный интерфейс Out-of-Band Management (mgmtX/0) для изолированного администрирования и SNMP/SSH."
+            }
+            HardwareModule::Vic2Fxs => {
+                "Два голосовых порта FXS (fxsX/0..1) для подключения IP/аналоговой телефонии и корпоративной АТС."
+            }
+            HardwareModule::IdsSensor => {
+                "Аппаратная плата обнаружения и предотвращения вторжений (СОВ/IPS). Включает inline-блокировку атак на устройстве."
+            }
+            HardwareModule::GostSkzi => {
+                "Аппаратный криптоускоритель ГОСТ Р 34.12-2015 «Кузнечик» (класс КС2) и выделенный оптический крипто-порт."
+            }
+            HardwareModule::CoverPlate => {
+                "Защитная металлическая заглушка для закрытия неиспользуемого отсека шасси."
+            }
+        }
+    }
+
+    pub fn port_specs(self, slot_idx: usize, dev_kind: DevKind) -> Vec<(String, PortMedia, PortMode)> {
+        let s = slot_idx + 2; // слот 0 -> модуль 2, чтобы не пересекаться со встроенными портами 0/1
+        let default_l2 = dev_kind.is_switch() || dev_kind == DevKind::IdsIps;
+        match self {
+            HardwareModule::Nim2Ge => {
+                let mode = if default_l2 { PortMode::Access(1) } else { PortMode::Routed };
+                vec![
+                    (format!("gi{s}/0/0"), PortMedia::Copper, mode.clone()),
+                    (format!("gi{s}/0/1"), PortMedia::Copper, mode),
+                ]
+            }
+            HardwareModule::Hwic4Esw => (0..4)
+                .map(|k| (format!("fa{s}/0/{k}"), PortMedia::Copper, PortMode::Access(1)))
+                .collect(),
+            HardwareModule::Nm8Esw => (0..8)
+                .map(|k| (format!("fa{s}/0/{k}"), PortMedia::Copper, PortMode::Access(1)))
+                .collect(),
+            HardwareModule::Hwic4Poe => (0..4)
+                .map(|k| (format!("poe{s}/0/{k}"), PortMedia::Copper, PortMode::Access(1)))
+                .collect(),
+            HardwareModule::Sfp2G => {
+                let mode = if default_l2 { PortMode::Access(1) } else { PortMode::Routed };
+                vec![
+                    (format!("sfp{s}/0/0"), PortMedia::Fiber, mode.clone()),
+                    (format!("sfp{s}/0/1"), PortMedia::Fiber, mode),
+                ]
+            }
+            HardwareModule::SfpPlus10G => {
+                let mode = if default_l2 { PortMode::Access(1) } else { PortMode::Routed };
+                vec![
+                    (format!("te{s}/0/0"), PortMedia::Fiber, mode.clone()),
+                    (format!("te{s}/0/1"), PortMedia::Fiber, mode),
+                ]
+            }
+            HardwareModule::Wmp300n | HardwareModule::Wifi6Ap => {
+                let mode = if dev_kind.is_switch() {
+                    PortMode::Access(1)
+                } else {
+                    PortMode::Routed
+                };
+                vec![("wlan0".to_string(), PortMedia::Wireless, mode)]
+            }
+            HardwareModule::Lte4gWan => vec![(
+                format!("cell{slot_idx}/0"),
+                PortMedia::Wireless,
+                PortMode::Routed,
+            )],
+            HardwareModule::Wic2T => vec![
+                (format!("se{slot_idx}/0/0"), PortMedia::Copper, PortMode::Routed),
+                (format!("se{slot_idx}/0/1"), PortMedia::Copper, PortMode::Routed),
+            ],
+            HardwareModule::MgmtOobGe => vec![(
+                format!("mgmt{slot_idx}/0"),
+                PortMedia::Copper,
+                PortMode::Routed,
+            )],
+            HardwareModule::Vic2Fxs => vec![
+                (format!("fxs{slot_idx}/0"), PortMedia::Copper, PortMode::Access(1)),
+                (format!("fxs{slot_idx}/1"), PortMedia::Copper, PortMode::Access(1)),
+            ],
+            HardwareModule::IdsSensor => vec![(
+                format!("ips{slot_idx}/0"),
+                PortMedia::Copper,
+                PortMode::Access(1),
+            )],
+            HardwareModule::GostSkzi => vec![(
+                format!("gost{slot_idx}/0"),
+                PortMedia::Fiber,
+                PortMode::Routed,
+            )],
+            HardwareModule::CoverPlate => Vec::new(),
+        }
+    }
+}
+
+/// Отсек расширения в шасси устройства.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleSlot {
+    pub label: String,
+    pub module: Option<HardwareModule>,
+    pub port_names: Vec<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Device {
     pub id: DevId,
@@ -1954,6 +2222,10 @@ pub struct Device {
     pub snmp_manager: SnmpManagerCfg,
     /// Настройки защиты (СЗИ, L2/L3-защита, ГОСТ СКЗИ) и счётчики трафика.
     pub security: SecurityCfg,
+    /// Питание устройства (как в Cisco PT: для установки/снятия модулей питание нужно выключить).
+    pub powered_on: bool,
+    /// Слоты расширения модулей шасси (HWIC / NM / SFP / Wi-Fi / СКЗИ).
+    pub module_slots: Vec<ModuleSlot>,
 }
 
 impl Device {
@@ -2032,6 +2304,8 @@ impl Device {
                 traps: Vec::new(),
             },
             security: SecurityCfg::default(),
+            powered_on: true,
+            module_slots: default_slots_for(kind),
         };
         match kind {
             DevKind::Ngfw => {
@@ -2086,6 +2360,9 @@ impl Device {
     }
 
     pub fn l3_ifaces(&self) -> Vec<(String, Ipv4Net)> {
+        if !self.powered_on {
+            return Vec::new();
+        }
         let mut v = Vec::new();
         for p in &self.ports {
             if p.enabled && p.is_l3() {
@@ -2156,6 +2433,9 @@ impl Device {
 
     /// Подключённые сети (ip/prefix + интерфейс)
     pub fn connected_nets(&self) -> Vec<(Ipv4Net, String)> {
+        if !self.powered_on {
+            return Vec::new();
+        }
         let mut v = Vec::new();
         for p in &self.ports {
             if p.enabled && p.is_l3() {
@@ -2479,7 +2759,7 @@ impl Device {
             }
             s.push_str("!\n");
         }
-        if self.kind.has_wireless() && (self.wireless.enabled || !self.wireless.ssid.is_empty()) {
+        if self.has_wireless() && (self.wireless.enabled || !self.wireless.ssid.is_empty()) {
             if self.wireless.enabled {
                 s.push_str("wireless enable\n");
             } else {
@@ -2668,6 +2948,217 @@ impl Link {
 
     pub fn touches(&self, dev: DevId) -> bool {
         self.a.dev == dev || self.b.dev == dev
+    }
+}
+
+impl Device {
+    /// Имеет ли устройство беспроводной интерфейс (встроенный или через установленный модуль WMP300N).
+    pub fn has_wireless(&self) -> bool {
+        self.kind.has_wireless() || self.ports.iter().any(|p| p.media == PortMedia::Wireless)
+    }
+
+    /// Список аппаратных модулей, совместимых с данным типом оборудования.
+    pub fn compatible_modules(&self) -> Vec<HardwareModule> {
+        if self.kind.is_router() || matches!(self.kind, DevKind::Ngfw | DevKind::CryptoGateway) {
+            vec![
+                HardwareModule::Nim2Ge,
+                HardwareModule::Sfp2G,
+                HardwareModule::SfpPlus10G,
+                HardwareModule::Hwic4Esw,
+                HardwareModule::Nm8Esw,
+                HardwareModule::Hwic4Poe,
+                HardwareModule::Wic2T,
+                HardwareModule::Lte4gWan,
+                HardwareModule::Wifi6Ap,
+                HardwareModule::Wmp300n,
+                HardwareModule::MgmtOobGe,
+                HardwareModule::Vic2Fxs,
+                HardwareModule::IdsSensor,
+                HardwareModule::GostSkzi,
+                HardwareModule::CoverPlate,
+            ]
+        } else if self.kind.is_switch() || self.kind == DevKind::IdsIps {
+            vec![
+                HardwareModule::Sfp2G,
+                HardwareModule::SfpPlus10G,
+                HardwareModule::Nim2Ge,
+                HardwareModule::Hwic4Esw,
+                HardwareModule::Nm8Esw,
+                HardwareModule::Hwic4Poe,
+                HardwareModule::MgmtOobGe,
+                HardwareModule::IdsSensor,
+                HardwareModule::GostSkzi,
+                HardwareModule::CoverPlate,
+            ]
+        } else if self.kind.is_computer()
+            || self.kind.is_server()
+            || matches!(self.kind, DevKind::SiemServer | DevKind::AaaServer)
+        {
+            vec![
+                HardwareModule::Wmp300n,
+                HardwareModule::Nim2Ge,
+                HardwareModule::Sfp2G,
+                HardwareModule::SfpPlus10G,
+                HardwareModule::MgmtOobGe,
+                HardwareModule::Lte4gWan,
+                HardwareModule::GostSkzi,
+                HardwareModule::CoverPlate,
+            ]
+        } else if self.kind.is_phone() || self.kind.is_pbx() {
+            vec![
+                HardwareModule::Vic2Fxs,
+                HardwareModule::Nim2Ge,
+                HardwareModule::Hwic4Poe,
+                HardwareModule::Wmp300n,
+                HardwareModule::CoverPlate,
+            ]
+        } else if self.kind.category() == Category::Wireless || self.kind.is_iot_gateway() {
+            vec![
+                HardwareModule::Sfp2G,
+                HardwareModule::Nim2Ge,
+                HardwareModule::Hwic4Poe,
+                HardwareModule::Lte4gWan,
+                HardwareModule::MgmtOobGe,
+                HardwareModule::GostSkzi,
+                HardwareModule::CoverPlate,
+            ]
+        } else {
+            vec![
+                HardwareModule::Wmp300n,
+                HardwareModule::Lte4gWan,
+                HardwareModule::GostSkzi,
+                HardwareModule::CoverPlate,
+            ]
+        }
+    }
+
+    /// Установить аппаратный модуль в указанный слот (требует выключенного питания PWR, как в Cisco PT).
+    pub fn install_module(&mut self, slot_idx: usize, module: HardwareModule) -> Result<String, String> {
+        if self.powered_on {
+            return Err("Нельзя устанавливать модуль при включённом питании! Сначала выключите тумблер питания (PWR).".to_string());
+        }
+        if slot_idx >= self.module_slots.len() {
+            return Err("Слот расширения не найден".to_string());
+        }
+        if !self.compatible_modules().contains(&module) {
+            return Err(format!("Модуль {} несовместим с {}", module.code(), self.model()));
+        }
+        if let Some(existing) = self.module_slots[slot_idx].module {
+            if existing != HardwareModule::CoverPlate {
+                return Err(format!(
+                    "Слот уже занят модулем {} — сначала извлеките его",
+                    existing.code()
+                ));
+            }
+        }
+        if matches!(module, HardwareModule::Wmp300n | HardwareModule::Wifi6Ap)
+            && self.ports.iter().any(|p| p.name.eq_ignore_ascii_case("wlan0"))
+        {
+            return Err("Беспроводной адаптер Wi-Fi (wlan0) уже установлен на этом устройстве".to_string());
+        }
+
+        let specs = module.port_specs(slot_idx, self.kind);
+        let mut added_names = Vec::with_capacity(specs.len());
+        for (base_name, media, mode) in specs {
+            let mut pname = base_name.clone();
+            let mut suffix = 1usize;
+            while self.ports.iter().any(|p| p.name.eq_ignore_ascii_case(&pname)) {
+                pname = format!("{base_name}_{suffix}");
+                suffix += 1;
+            }
+            let idx = self.ports.len();
+            self.ports.push(Port {
+                name: pname.clone(),
+                mac: make_mac(self.id, idx),
+                media,
+                enabled: true,
+                desc: format!("Модуль {}", module.code()),
+                mode,
+                ip: None,
+                acl_in: None,
+                acl_out: None,
+                ospf_area: None,
+                crypto_map: None,
+            });
+            added_names.push(pname);
+        }
+
+        match module {
+            HardwareModule::Wmp300n => {
+                self.wireless.enabled = true;
+                if self.kind.is_router() {
+                    self.wireless.mode = "ap".to_string();
+                    if self.wireless.ssid.is_empty() {
+                        self.wireless.ssid = format!("{}-WiFi", self.name);
+                    }
+                } else {
+                    self.wireless.mode = "client".to_string();
+                }
+            }
+            HardwareModule::Wifi6Ap => {
+                self.wireless.enabled = true;
+                self.wireless.mode = "ap".to_string();
+                self.wireless.security = "wpa3".to_string();
+                if self.wireless.ssid.is_empty() {
+                    self.wireless.ssid = format!("{}-WiFi6", self.name);
+                }
+                if self.wireless.password.is_empty() {
+                    self.wireless.password = "nts12345".to_string();
+                }
+            }
+            HardwareModule::IdsSensor => {
+                self.security.ips_enabled = true;
+                self.security.ips_inline_block = true;
+            }
+            HardwareModule::GostSkzi => {
+                self.security.gost_class = "КС2".to_string();
+                self.security.gost_cipher = "Кузнечик".to_string();
+            }
+            _ => {}
+        }
+
+        let slot_label = self.module_slots[slot_idx].label.clone();
+        self.module_slots[slot_idx].module = Some(module);
+        self.module_slots[slot_idx].port_names = added_names.clone();
+
+        if added_names.is_empty() {
+            Ok(format!("Установлен {} в {slot_label}", module.code()))
+        } else {
+            Ok(format!(
+                "Установлен {} в {slot_label} (+{})",
+                module.code(),
+                added_names.join(", ")
+            ))
+        }
+    }
+}
+
+fn default_slots_for(kind: DevKind) -> Vec<ModuleSlot> {
+    if kind.is_router() || matches!(kind, DevKind::Ngfw | DevKind::CryptoGateway) {
+        vec![
+            ModuleSlot { label: "HWIC 0".into(), module: None, port_names: Vec::new() },
+            ModuleSlot { label: "HWIC 1".into(), module: None, port_names: Vec::new() },
+            ModuleSlot { label: "NM / SFP 2".into(), module: None, port_names: Vec::new() },
+        ]
+    } else if kind.is_switch() || kind == DevKind::IdsIps {
+        vec![
+            ModuleSlot { label: "Uplink 0".into(), module: None, port_names: Vec::new() },
+            ModuleSlot { label: "Uplink 1".into(), module: None, port_names: Vec::new() },
+        ]
+    } else if kind.is_computer()
+        || kind.is_server()
+        || matches!(kind, DevKind::SiemServer | DevKind::AaaServer)
+    {
+        vec![
+            ModuleSlot { label: "Slot 0 (NIC / Wi-Fi)".into(), module: None, port_names: Vec::new() },
+            ModuleSlot { label: "Slot 1 (Expansion)".into(), module: None, port_names: Vec::new() },
+        ]
+    } else {
+        vec![ModuleSlot {
+            label: "Slot 0 (Expansion)".into(),
+            module: None,
+            port_names: Vec::new(),
+        }]
     }
 }
 
@@ -2867,6 +3358,70 @@ impl Topology {
             .find(|d| d.name.eq_ignore_ascii_case(name))
             .map(|d| d.id)
     }
+    /// Извлечь аппаратный модуль из слота (требует выключенного питания PWR).
+    /// Корректно удаляет кабели, подключённые к портам модуля, и переиндексирует оставшиеся линки.
+    pub fn remove_device_module(&mut self, dev_id: DevId, slot_idx: usize) -> Result<String, String> {
+        let Some(dev) = self.devices.get(&dev_id) else {
+            return Err("Устройство не найдено".to_string());
+        };
+        if dev.powered_on {
+            return Err("Нельзя извлекать модуль при включённом питании! Сначала выключите тумблер питания (PWR).".to_string());
+        }
+        let Some(slot) = dev.module_slots.get(slot_idx) else {
+            return Err("Слот расширения не найден".to_string());
+        };
+        let Some(module) = slot.module else {
+            return Err("Слот уже пуст".to_string());
+        };
+        let slot_label = slot.label.clone();
+        let remove_names: std::collections::HashSet<String> = slot
+            .port_names
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        // Определяем индексы удаляемых портов и карту новых индексов оставшихся портов
+        let mut old_to_new: Vec<Option<usize>> = Vec::with_capacity(dev.ports.len());
+        let mut next_idx = 0usize;
+        for p in &dev.ports {
+            if remove_names.contains(&p.name.to_ascii_lowercase()) {
+                old_to_new.push(None);
+            } else {
+                old_to_new.push(Some(next_idx));
+                next_idx += 1;
+            }
+        }
+
+        // Удаляем связи с удаляемыми портами и обновляем индексы портов в оставшихся связях
+        self.links.retain_mut(|l| {
+            if l.a.dev == dev_id {
+                match old_to_new.get(l.a.port).copied().flatten() {
+                    Some(ni) => l.a.port = ni,
+                    None => return false,
+                }
+            }
+            if l.b.dev == dev_id {
+                match old_to_new.get(l.b.port).copied().flatten() {
+                    Some(ni) => l.b.port = ni,
+                    None => return false,
+                }
+            }
+            true
+        });
+
+        if let Some(dev) = self.devices.get_mut(&dev_id) {
+            dev.ports.retain(|p| !remove_names.contains(&p.name.to_ascii_lowercase()));
+            if let Some(s) = dev.module_slots.get_mut(slot_idx) {
+                s.module = None;
+                s.port_names.clear();
+            }
+            if module == HardwareModule::Wmp300n && !dev.has_wireless() {
+                dev.wireless.enabled = false;
+            }
+        }
+
+        Ok(format!("Модуль {} извлечён из {slot_label}", module.code()))
+    }
 }
 
 #[cfg(test)]
@@ -2913,5 +3468,45 @@ mod tests {
         assert_eq!(normalize_ifname("GigabitEthernet 1/0/1"), "gi1/0/1");
         assert_eq!(normalize_ifname("Vlan 10"), "vlan10");
         assert_eq!(normalize_ifname("Tunnel 3"), "tunnel3");
+    }
+
+    #[test]
+    fn hardware_modules_require_power_off_and_preserve_links_on_remove() {
+        let mut t = Topology::empty();
+        let pc = t.add_device(DevKind::Pc, (0.0, 0.0));
+        let sw = t.add_device(DevKind::Mes2408, (150.0, 0.0));
+        assert!(!t.device(pc).unwrap().has_wireless());
+        assert_eq!(t.device(pc).unwrap().ports.len(), 1);
+
+        // При включённом питании установка запрещена (как в Cisco PT)
+        assert!(t.device_mut(pc).unwrap().install_module(0, HardwareModule::Wmp300n).is_err());
+
+        // Выключаем питание -> ставим Wi-Fi WMP300N в Слот 0 и 2×GE в Слот 1
+        t.device_mut(pc).unwrap().powered_on = false;
+        let msg = t.device_mut(pc).unwrap().install_module(0, HardwareModule::Wmp300n).unwrap();
+        assert!(msg.contains("WMP300N"));
+        assert!(t.device(pc).unwrap().has_wireless());
+        assert_eq!(t.device(pc).unwrap().ports.len(), 2);
+
+        t.device_mut(pc).unwrap().install_module(1, HardwareModule::Nim2Ge).unwrap();
+        assert_eq!(t.device(pc).unwrap().ports.len(), 4); // eth0, wlan0, gi3/0/0, gi3/0/1
+
+        // Подключаем кабель к последнему порту gi3/0/1 (индекс 3)
+        t.connect(Endpoint { dev: pc, port: 3 }, Endpoint { dev: sw, port: 0 }, CableType::Straight).unwrap();
+
+        // Извлекаем WMP300N (индекс 1) — порт gi3/0/1 сдвигается на индекс 2, линк обязан сохраниться и переиндексироваться!
+        t.remove_device_module(pc, 0).unwrap();
+        assert!(!t.device(pc).unwrap().has_wireless());
+        assert_eq!(t.device(pc).unwrap().ports.len(), 3);
+        assert_eq!(t.links.len(), 1);
+        assert_eq!(t.links[0].a.port, 2);
+
+        // Проверяем сохранение/загрузку модулей и питания в .ept
+        let saved = crate::format::save(&t);
+        let loaded = crate::format::load(&saved).unwrap();
+        let d = loaded.device(pc).unwrap();
+        assert!(!d.powered_on);
+        assert_eq!(d.module_slots[1].module, Some(HardwareModule::Nim2Ge));
+        assert_eq!(d.ports.len(), 3);
     }
 }

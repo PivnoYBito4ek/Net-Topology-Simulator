@@ -1,5 +1,5 @@
-#ifndef MyAppVersion
-  #define MyAppVersion "1.5.0"
+﻿#ifndef MyAppVersion
+  #define MyAppVersion "2.0.0"
 #endif
 
 [Setup]
@@ -14,7 +14,7 @@ DefaultDirName={autopf}\Net Topology Simulator
 DefaultGroupName=Net Topology Simulator (NTS)
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
-OutputDir=..\dist
+OutputDir=..\dist-win
 OutputBaseFilename=NTS-Setup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\NTS.exe
@@ -39,9 +39,9 @@ Name: "assoc_ept"; Description: "Ассоциировать файлы топо�
 Source: "..\target\release\NTS.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\CONTRIBUTORS.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\demo_*.ept"; DestDir: "{app}\demos"; Flags: ignoreversion
+Source: "..\assets\icon.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\demos\*.ept"; DestDir: "{app}\demos"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{group}\Net Topology Simulator (NTS)"; Filename: "{app}\NTS.exe"; IconFilename: "{app}\icon.ico"
