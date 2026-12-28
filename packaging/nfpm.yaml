@@ -1,0 +1,78 @@
+name: "nts"
+arch: "amd64"
+platform: "linux"
+version: "2.0.0"
+release: "1"
+section: "net"
+priority: "optional"
+maintainer: "Net Topology Simulator (NTS) Contributors <contributors@nts.local>"
+description: |
+  Net Topology Simulator (NTS) — симулятор сетей с открытым кодом (New GUI).
+  Топология, аппаратные модули расширения, VLAN, STP, OSPF/RIP, ACL/IPsec/GRE,
+  СЗИ (NGFW, СКЗИ ГОСТ, IDS/IPS, SIEM, AAA), имитация атак, SNMP Manager /
+  MIB Browser, телефония, IoT и Wi-Fi.
+vendor: "NTS Project"
+homepage: "https://github.com/PivnoYBito4ek/Net-Topology-Simulator"
+license: "GPL-3.0-or-later"
+
+contents:
+  - src: ./target/release/NTS
+    dst: /usr/bin/nts
+    file_info:
+      mode: 0755
+  - src: ./packaging/nts.desktop
+    dst: /usr/share/applications/nts.desktop
+    file_info:
+      mode: 0644
+  - src: ./packaging/nts.xml
+    dst: /usr/share/mime/packages/nts.xml
+    file_info:
+      mode: 0644
+  - src: ./assets/icon.png
+    dst: /usr/share/icons/hicolor/512x512/apps/nts.png
+    file_info:
+      mode: 0644
+  - src: ./assets/icon.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/nts.svg
+    file_info:
+      mode: 0644
+  - src: ./LICENSE
+    dst: /usr/share/licenses/nts/LICENSE
+    file_info:
+      mode: 0644
+  - src: ./README.md
+    dst: /usr/share/doc/nts/README.md
+    file_info:
+      mode: 0644
+  - src: ./demos/*.ept
+    dst: /usr/share/nts/demos/
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0
+      - libgl1
+      - libegl1
+      - libxkbcommon0
+      - libwayland-client0
+      - libx11-6
+  rpm:
+    depends:
+      - gtk3
+      - mesa-libGL
+      - mesa-libEGL
+      - libxkbcommon
+      - libwayland-client
+      - libwayland-egl
+  archlinux:
+    depends:
+      - gtk3
+      - libglvnd
+      - libxkbcommon
+      - wayland
+      - libx11
+      - libxcursor
+      - libxrandr
+      - libxi

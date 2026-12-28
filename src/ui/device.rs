@@ -94,6 +94,11 @@ pub struct DeviceUi {
     pub trap_test_agent: Option<DevId>,
     pub trap_msg: String,
     pub agent_trap_host_buf: String,
+    // Аппаратные модули (вкладка Physical в стиле Cisco PT)
+    pub selected_module: Option<HardwareModule>,
+    pub selected_slot: usize,
+    pub module_msg: String,
+    pub module_is_err: bool,
 }
 
 impl DeviceUi {
@@ -229,6 +234,10 @@ impl DeviceUi {
             agent_trap_host_buf: dev
                 .and_then(|d| d.snmp.host.map(|h| h.to_string()))
                 .unwrap_or_default(),
+            selected_module: dev.and_then(|d| d.compatible_modules().first().copied()),
+            selected_slot: 0,
+            module_msg: String::new(),
+            module_is_err: false,
         }
     }
 }
@@ -249,29 +258,47 @@ fn mask_to_prefix(s: &str) -> Option<u8> {
     }
 }
 
-fn tabs_for(kind: DevKind) -> Vec<&'static str> {
+fn tabs_for(dev: &Device) -> Vec<&'static str> {
+    let kind = dev.kind;
     let mut v = if matches!(kind, DevKind::Wep2ac | DevKind::Wep3ax | DevKind::Wep2acSmart | DevKind::WifiRouter) {
         vec!["Physical", "Config", "Wi-Fi", "NAT", "CLI", "Attributes"]
     } else if kind == DevKind::Pc || kind == DevKind::Laptop {
         let mut v = vec!["Physical", "Config", "Desktop"];
-        if kind == DevKind::Laptop { v.push("Wi-Fi"); }
+        if dev.has_wireless() {
+            v.push("Wi-Fi");
+        }
         v.push("Attributes");
         v
     } else if kind.is_server() || matches!(kind, DevKind::SiemServer | DevKind::AaaServer) {
-        vec!["Physical", "Config", "Services", "Desktop", "Attributes"]
+        let mut v = vec!["Physical", "Config", "Services", "Desktop"];
+        if dev.has_wireless() {
+            v.push("Wi-Fi");
+        }
+        v.push("Attributes");
+        v
     } else if kind.is_router()
         || kind.is_switch()
         || kind.category() == Category::Wireless
         || kind == DevKind::IdsIps
     {
-        vec!["Physical", "Config", "NAT", "CLI", "Attributes"]
+        let mut v = vec!["Physical", "Config"];
+        if dev.has_wireless() {
+            v.push("Wi-Fi");
+        }
+        v.extend(["NAT", "CLI", "Attributes"]);
+        v
     } else if kind.is_phone() || kind.is_pbx() {
         vec!["Physical", "Config", "GUI", "Call Manager"]
     } else if kind.is_iot_gateway() {
         vec!["Physical", "Config", "IoT", "Wi-Fi", "Attributes"]
     } else if kind.is_iot() {
-        vec!["Physical", "Config", "Attributes"]
-    } else if kind.is_wireless_client() {
+        let mut v = vec!["Physical", "Config"];
+        if dev.has_wireless() {
+            v.push("Wi-Fi");
+        }
+        v.push("Attributes");
+        v
+    } else if kind.is_wireless_client() || dev.has_wireless() {
         vec!["Physical", "Config", "Desktop", "Wi-Fi", "Attributes"]
     } else {
         vec!["Physical", "Config", "Desktop", "Attributes"]
@@ -292,9 +319,28 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let dev = app.topo.device(id).cloned().unwrap();
-    let tabs = tabs_for(dev.kind);
+    if st.port_ips.len() != dev.ports.len() {
+        st.port_ips = dev
+            .ports
+            .iter()
+            .map(|p| {
+                (
+                    p.ip.map(|n| n.addr.to_string()).unwrap_or_default(),
+                    p.ip.map(|n| prefix_to_mask(n.prefix))
+                        .unwrap_or_else(|| "255.255.255.0".to_string()),
+                )
+            })
+            .collect();
+    }
+    let tabs = tabs_for(&dev);
     let mut close = false;
-    let title = format!("{} — {} ({})", dev.name, dev.model(), dev.kind.title_ru());
+    let title = format!(
+        "{} — {} ({}){}",
+        dev.name,
+        dev.model(),
+        dev.kind.title_ru(),
+        if dev.powered_on { "" } else { " [ВЫКЛ]" }
+    );
     egui::Window::new(title)
         .id(egui::Id::new(("device_window", id)))
         .default_size(Vec2::new(780.0, 580.0))
@@ -306,7 +352,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 for (i, t) in tabs.iter().enumerate() {
                     if ui.selectable_label(st.tab == i, *t).clicked() {
                         st.tab = i;
-                        if *t == "CLI" {
+                        if *t == "CLI" && dev.powered_on {
                             app.cli_window = Some(id);
                         }
                     }
@@ -315,7 +361,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     if ui.button("Закрыть").clicked() {
                         close = true;
                     }
-                    if ui.button("CLI").clicked() {
+                    if ui
+                        .add_enabled(dev.powered_on, egui::Button::new("CLI"))
+                        .on_disabled_hover_text("Устройство выключено (PWR OFF) — включите питание во вкладке Physical")
+                        .clicked()
+                    {
                         app.cli_window = Some(id);
                     }
                 });
@@ -326,20 +376,25 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let name = tabs[st.tab.min(tabs.len() - 1)];
-                    match name {
-                        "Physical" => physical(app, &mut st, ui, id),
-                        "Config" => config_tab(app, &mut st, ui, id),
-                        "Desktop" => desktop(app, &mut st, ui, id),
-                        "Services" => services(app, &mut st, ui, id),
-                        "CLI" => cli_tab(app, ui, id),
-                        "Wi-Fi" => super::wifi::tab(app, &mut st, ui, id),
-                        "NAT" => nat_tab(app, &mut st, ui, id),
-                        "Attributes" => attributes(app, ui, id),
-                        "IoT" => iot_gateway_tab(app, &mut st, ui, id),
-                        "GUI" => phone_gui(app, &mut st, ui, id),
-                        "Call Manager" => call_manager(app, &mut st, ui, id),
-                        "INFO (НПА РФ)" => security_info_tab(app, ui, id),
-                        _ => {}
+                    let allowed_when_off = matches!(name, "Physical" | "Attributes" | "INFO (НПА РФ)");
+                    if !dev.powered_on && !allowed_when_off {
+                        powered_off_lockout(app, &mut st, ui, id, name);
+                    } else {
+                        match name {
+                            "Physical" => physical(app, &mut st, ui, id),
+                            "Config" => config_tab(app, &mut st, ui, id),
+                            "Desktop" => desktop(app, &mut st, ui, id),
+                            "Services" => services(app, &mut st, ui, id),
+                            "CLI" => cli_tab(app, ui, id),
+                            "Wi-Fi" => super::wifi::tab(app, &mut st, ui, id),
+                            "NAT" => nat_tab(app, &mut st, ui, id),
+                            "Attributes" => attributes(app, ui, id),
+                            "IoT" => iot_gateway_tab(app, &mut st, ui, id),
+                            "GUI" => phone_gui(app, &mut st, ui, id),
+                            "Call Manager" => call_manager(app, &mut st, ui, id),
+                            "INFO (НПА РФ)" => security_info_tab(app, ui, id),
+                            _ => {}
+                        }
                     }
                 });
         });
@@ -350,28 +405,469 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 }
 
-fn physical(app: &App, _st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
-    let Some(d) = app.topo.device(id) else { return };
-    ui.add_space(6.0);
+fn powered_off_lockout(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId, tab_name: &str) {
+    let dev_name = app
+        .topo
+        .device(id)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "Устройство".to_string());
+    ui.add_space(36.0);
+    ui.vertical_centered(|ui| {
+        egui::Frame::new()
+            .fill(theme::panel2())
+            .corner_radius(egui::CornerRadius::same(12))
+            .stroke(egui::Stroke::new(1.0_f32, theme::err()))
+            .inner_margin(egui::Margin::symmetric(24, 20))
+            .show(ui, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(
+                    RichText::new("Питание устройства выключено (PWR OFF)")
+                        .font(theme::font_medium(15.5))
+                        .color(theme::err()),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Устройство «{dev_name}» физически отключено от питания.\nВкладка «{tab_name}», изменение конфигурации, сервисов и консоль CLI недоступны, пока питание не включено."
+                    ))
+                    .size(12.5)
+                    .color(theme::sec()),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            Vec2::new(190.0, 32.0),
+                            egui::Button::new(
+                                RichText::new("Включить питание (PWR ON)")
+                                    .color(theme::accent_fg())
+                                    .strong(),
+                            )
+                            .fill(theme::accent()),
+                        )
+                        .clicked()
+                    {
+                        if let Some(d) = app.topo.device_mut(id) {
+                            d.powered_on = true;
+                        }
+                        app.dirty = true;
+                        app.log_line(format!("Питание {dev_name} включено (PWR ON)"));
+                        st.module_is_err = false;
+                        st.module_msg = "Питание устройства включено (PWR ON)".to_string();
+                    }
+                    if ui
+                        .add_sized(
+                            Vec2::new(190.0, 32.0),
+                            egui::Button::new("Перейти во вкладку Physical"),
+                        )
+                        .clicked()
+                    {
+                        st.tab = 0;
+                    }
+                });
+            });
+    });
+}
+
+fn physical(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
+    let Some(d) = app.topo.device(id).cloned() else {
+        return;
+    };
+    let compat = d.compatible_modules();
+    if st.selected_module.map(|m| !compat.contains(&m)).unwrap_or(true) {
+        st.selected_module = compat.first().copied();
+    }
+    if !d.module_slots.is_empty() && st.selected_slot >= d.module_slots.len() {
+        st.selected_slot = 0;
+    }
+
+    ui.add_space(4.0);
+    // Шапка устройства + тумблер питания (как в Cisco Packet Tracer)
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(120.0, 90.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 8.0, theme::panel3());
-        super::icons::draw(ui.painter(), rect, d.kind, false, false, 1.4);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(66.0, 56.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 8.0, theme::panel3());
+        super::icons::draw(ui.painter(), rect, d.kind, false, false, 1.0);
         ui.vertical(|ui| {
-            ui.label(RichText::new(d.kind.title_ru()).strong().size(15.0));
-            ui.label(format!("Модель: {}", d.model()));
-            ui.label(format!("Имя: {}", d.name));
-            ui.label(format!(
-                "IP: {}",
-                engine::server_ip(d)
-                    .map(|x| x.to_string())
-                    .unwrap_or_else(|| "не назначен".to_string())
-            ));
+            ui.label(RichText::new(format!("{} · {}", d.name, d.model())).strong().size(14.5));
+            ui.label(
+                RichText::new(format!(
+                    "{} · портов: {} · IP: {}",
+                    d.kind.title_ru(),
+                    d.ports.len(),
+                    engine::server_ip(&d)
+                        .map(|x| x.to_string())
+                        .unwrap_or_else(|| "не назначен".to_string())
+                ))
+                .small()
+                .color(theme::muted()),
+            );
+        });
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let pwr_on = d.powered_on;
+            let (btn_txt, btn_col) = if pwr_on {
+                ("PWR: ВКЛ", theme::ok())
+            } else {
+                ("PWR: ВЫКЛ", theme::err())
+            };
+            let (pr, presp) = ui.allocate_exact_size(Vec2::new(112.0, 32.0), egui::Sense::click());
+            let p = ui.painter();
+            let cr = egui::CornerRadius::same(8);
+            p.rect_filled(pr, cr, if presp.hovered() { theme::panel3() } else { theme::panel2() });
+            p.rect_stroke(pr, cr, egui::Stroke::new(1.25_f32, btn_col), egui::StrokeKind::Inside);
+            p.circle_filled(egui::Pos2::new(pr.left() + 14.0, pr.center().y), 4.2, btn_col);
+            p.text(
+                egui::Pos2::new(pr.left() + 26.0, pr.center().y),
+                egui::Align2::LEFT_CENTER,
+                btn_txt,
+                theme::font_medium(12.0),
+                btn_col,
+            );
+            if presp
+                .on_hover_text(if pwr_on {
+                    "Выключить питание устройства (необходимо для установки/снятия модулей)"
+                } else {
+                    "Включить питание устройства"
+                })
+                .clicked()
+            {
+                let next_pwr = !pwr_on;
+                if let Some(dev_mut) = app.topo.device_mut(id) {
+                    dev_mut.powered_on = next_pwr;
+                }
+                if !next_pwr && app.cli_window == Some(id) {
+                    app.cli_window = None;
+                }
+                app.dirty = true;
+                st.module_is_err = false;
+                st.module_msg = if next_pwr {
+                    "Питание устройства включено (PWR ON)".to_string()
+                } else {
+                    "Питание выключено (PWR OFF) — настройка и CLI заблокированы; можно менять модули".to_string()
+                };
+            }
         });
     });
-    ui.add_space(8.0);
-    ui.label(RichText::new("Порты").strong());
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    let mut do_install: Option<(usize, HardwareModule)> = None;
+    let mut do_remove: Option<usize> = None;
+
+    // Двухколоночный интерфейс Cisco Physical: слева каталог модулей, справа шасси со слотами
+    ui.horizontal_top(|ui| {
+        // Левая колонка: Каталог модулей
+        ui.vertical(|ui| {
+            ui.set_width(220.0);
+            ui.label(
+                RichText::new(format!("Модули расширения ({})", compat.len()))
+                    .strong()
+                    .size(12.5),
+            );
+            ui.add_space(4.0);
+            theme::recessed_frame().show(ui, |ui| {
+                ui.set_min_width(198.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("mod_catalog_scroll", id))
+                    .max_height(225.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for &m in &compat {
+                            let sel = st.selected_module == Some(m);
+                            let lbl = format!("{}\n{}", m.code(), m.title_ru());
+                            let resp = ui.add_sized(
+                                Vec2::new(188.0, 34.0),
+                                egui::Button::new(
+                                    RichText::new(lbl)
+                                        .size(10.8)
+                                        .color(if sel { theme::accent_fg() } else { theme::text() }),
+                                )
+                                .fill(if sel { theme::accent() } else { theme::panel() }),
+                            );
+                            if resp.clicked() {
+                                st.selected_module = Some(m);
+                            }
+                        }
+                    });
+            });
+
+            if let Some(m) = st.selected_module {
+                ui.add_space(6.0);
+                theme::recessed_frame().show(ui, |ui| {
+                    ui.set_width(198.0);
+                    ui.label(RichText::new(m.code()).monospace().strong().color(theme::accent_ink()));
+                    ui.label(RichText::new(m.description_ru()).small().color(theme::sec()));
+                });
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Правая колонка: Визуальное шасси + кликабельные слоты расширения + кнопки
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Шасси и слоты расширения").strong().size(12.5));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let hint = if d.powered_on {
+                        "Для замены модулей выключите PWR"
+                    } else {
+                        "Питание выключено — кликните по слоту"
+                    };
+                    ui.label(
+                        RichText::new(hint)
+                            .small()
+                            .color(if d.powered_on { theme::warn() } else { theme::ok() }),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+
+            // Визуальная лицевая панель шасси 1U (в стиле Cisco)
+            egui::Frame::new()
+                .fill(theme::deep())
+                .corner_radius(egui::CornerRadius::same(10))
+                .stroke(egui::Stroke::new(1.0_f32, theme::hair_strong()))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    // Верхняя линейка шасси: название + LED питания
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} · CHASSIS", d.model()))
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::muted()),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let led_col = if d.powered_on { theme::ok() } else { theme::err() };
+                            ui.label(
+                                RichText::new(if d.powered_on { "POWER ON" } else { "POWER OFF" })
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(led_col),
+                            );
+                            let (lr, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(lr.center(), 3.2, led_col);
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    // Интерактивные отсеки (слоты) шасси
+                    let slots_count = d.module_slots.len().max(1);
+                    let bay_w = ((ui.available_width() - 8.0 * (slots_count.saturating_sub(1) as f32))
+                        / slots_count as f32)
+                        .clamp(120.0, 220.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                        for (si, slot) in d.module_slots.iter().enumerate() {
+                            let sel = st.selected_slot == si;
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(bay_w, 76.0), egui::Sense::click());
+                            let p = ui.painter();
+                            let cr = egui::CornerRadius::same(8);
+
+                            let (bg, border_col) = if slot.module.is_some() {
+                                (
+                                    if sel { theme::panel3() } else { theme::panel2() },
+                                    if sel { theme::accent() } else { theme::hair_strong() },
+                                )
+                            } else {
+                                (
+                                    theme::canvas(),
+                                    if sel || resp.hovered() { theme::accent() } else { theme::border() },
+                                )
+                            };
+                            p.rect_filled(r, cr, bg);
+                            p.rect_stroke(
+                                r,
+                                cr,
+                                egui::Stroke::new(if sel { 1.6_f32 } else { 1.0_f32 }, border_col),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            // Метка слота сверху
+                            p.text(
+                                egui::Pos2::new(r.left() + 8.0, r.top() + 11.0),
+                                egui::Align2::LEFT_CENTER,
+                                &slot.label,
+                                FontId::monospace(9.5),
+                                theme::muted(),
+                            );
+
+                            if let Some(m) = slot.module {
+                                // Установленный модуль: код + мини-гнезда портов
+                                p.text(
+                                    egui::Pos2::new(r.left() + 8.0, r.top() + 28.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    m.code(),
+                                    theme::font_medium(12.0),
+                                    theme::text(),
+                                );
+                                // Рисуем мини-индикаторы портов на планке модуля
+                                let n_ports = slot.port_names.len().min(4);
+                                for k in 0..n_ports {
+                                    let jx = r.left() + 16.0 + k as f32 * 20.0;
+                                    let jy = r.bottom() - 20.0;
+                                    let jr = egui::Rect::from_center_size(
+                                        egui::Pos2::new(jx, jy),
+                                        Vec2::new(13.0, 11.0),
+                                    );
+                                    let jcol = match m {
+                                        HardwareModule::Sfp2G
+                                        | HardwareModule::SfpPlus10G
+                                        | HardwareModule::GostSkzi => theme::accent_ink(),
+                                        HardwareModule::Wmp300n
+                                        | HardwareModule::Wifi6Ap
+                                        | HardwareModule::Lte4gWan => theme::ok(),
+                                        HardwareModule::Hwic4Poe | HardwareModule::IdsSensor => theme::warn(),
+                                        _ => theme::hair_strong(),
+                                    };
+                                    p.rect_filled(jr, egui::CornerRadius::same(2), theme::deep());
+                                    p.rect_stroke(jr, egui::CornerRadius::same(2), egui::Stroke::new(1.0_f32, jcol), egui::StrokeKind::Inside);
+                                }
+                                let badge: Option<(&str, egui::Color32)> = match m {
+                                    HardwareModule::Wmp300n => Some(("Wi-Fi", theme::ok())),
+                                    HardwareModule::Wifi6Ap => Some(("Wi-Fi 6", theme::ok())),
+                                    HardwareModule::Lte4gWan => Some(("4G/LTE", theme::ok())),
+                                    HardwareModule::SfpPlus10G => Some(("10G", theme::accent_ink())),
+                                    HardwareModule::GostSkzi => Some(("ГОСТ", theme::accent_ink())),
+                                    HardwareModule::Hwic4Poe => Some(("PoE+", theme::warn())),
+                                    HardwareModule::IdsSensor => Some(("IPS", theme::warn())),
+                                    HardwareModule::MgmtOobGe => Some(("OOB", theme::sec())),
+                                    HardwareModule::Vic2Fxs => Some(("FXS", theme::sec())),
+                                    HardwareModule::Nm8Esw => Some(("+4", theme::muted())),
+                                    _ => None,
+                                };
+                                if let Some((btxt, bcol)) = badge {
+                                    p.text(
+                                        egui::Pos2::new(r.right() - 8.0, r.bottom() - 20.0),
+                                        egui::Align2::RIGHT_CENTER,
+                                        btxt,
+                                        FontId::monospace(9.5),
+                                        bcol,
+                                    );
+                                } else if m == HardwareModule::CoverPlate {
+                                    p.text(
+                                        r.center() + Vec2::new(0.0, 12.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        "заглушка",
+                                        FontId::monospace(10.0),
+                                        theme::muted(),
+                                    );
+                                }
+                            } else {
+                                p.text(
+                                    r.center() + Vec2::new(0.0, 6.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Пустой слот",
+                                    FontId::proportional(11.5),
+                                    theme::muted(),
+                                );
+                                p.text(
+                                    r.center() + Vec2::new(0.0, 21.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    "клик — выбрать / поставить",
+                                    FontId::proportional(9.5),
+                                    theme::border(),
+                                );
+                            }
+
+                            let tip = match slot.module {
+                                Some(m) => format!("{}: {} ({})", slot.label, m.code(), slot.port_names.join(", ")),
+                                None => format!("{}: пуст — кликните для установки выбранного модуля", slot.label),
+                            };
+                            if resp.on_hover_text(tip).clicked() {
+                                st.selected_slot = si;
+                                if slot.module.is_none() {
+                                    if let Some(m) = st.selected_module {
+                                        do_install = Some((si, m));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+
+            ui.add_space(6.0);
+            // Явные кнопки установки и извлечения для выбранного слота
+            ui.horizontal(|ui| {
+                let slot_label = d
+                    .module_slots
+                    .get(st.selected_slot)
+                    .map(|s| s.label.as_str())
+                    .unwrap_or("Слот");
+                let has_mod = d
+                    .module_slots
+                    .get(st.selected_slot)
+                    .and_then(|s| s.module)
+                    .is_some();
+
+                if let Some(m) = st.selected_module {
+                    if ui
+                        .button(format!("Установить {} в {}", m.code(), slot_label))
+                        .clicked()
+                    {
+                        do_install = Some((st.selected_slot, m));
+                    }
+                }
+                if ui
+                    .add_enabled(has_mod, egui::Button::new("Извлечь модуль"))
+                    .clicked()
+                {
+                    do_remove = Some(st.selected_slot);
+                }
+            });
+
+            if !st.module_msg.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&st.module_msg)
+                        .small()
+                        .color(if st.module_is_err { theme::err() } else { theme::ok() }),
+                );
+            }
+        });
+    });
+
+    if let Some((si, m)) = do_install {
+        let res = app
+            .topo
+            .device_mut(id)
+            .map(|dev_mut| dev_mut.install_module(si, m))
+            .unwrap_or_else(|| Err("Устройство не найдено".to_string()));
+        match res {
+            Ok(msg) => {
+                app.dirty = true;
+                app.log_line(format!("{}: {msg}", d.name));
+                st.module_is_err = false;
+                st.module_msg = msg;
+            }
+            Err(err) => {
+                st.module_is_err = true;
+                st.module_msg = err;
+            }
+        }
+    }
+    if let Some(si) = do_remove {
+        match app.topo.remove_device_module(id, si) {
+            Ok(msg) => {
+                app.dirty = true;
+                app.log_line(format!("{}: {msg}", d.name));
+                st.module_is_err = false;
+                st.module_msg = msg;
+            }
+            Err(err) => {
+                st.module_is_err = true;
+                st.module_msg = err;
+            }
+        }
+    }
+
+    // Актуальный список всех портов (встроенных + модульных)
+    let Some(d) = app.topo.device(id) else { return };
+    ui.add_space(10.0);
+    ui.label(RichText::new(format!("Порты устройства ({})", d.ports.len())).strong());
     egui::Grid::new(("phys_ports", id))
         .num_columns(5)
         .striped(true)
@@ -389,7 +885,9 @@ fn physical(app: &App, _st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
                     PortMedia::Fiber => "оптика",
                     PortMedia::Wireless => "Wi-Fi",
                 });
-                ui.label(if !p.enabled {
+                ui.label(if !d.powered_on {
+                    RichText::new("pwr off").color(theme::err())
+                } else if !p.enabled {
                     RichText::new("down").color(theme::err())
                 } else {
                     RichText::new("up").color(theme::ok())
@@ -577,7 +1075,7 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
                                     app.cli_window = Some(id);
                                 }
                                 DesktopApp::Wifi => {
-                                    st.tab = tabs_for(d.kind)
+                                    st.tab = tabs_for(&d)
                                         .iter()
                                         .position(|t| *t == "Wi-Fi")
                                         .unwrap_or(0);
@@ -646,7 +1144,7 @@ fn desktop(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevId) {
             st.desk = DesktopApp::Menu;
         }
         DesktopApp::Wifi => {
-            st.tab = tabs_for(d.kind)
+            st.tab = tabs_for(&d)
                 .iter()
                 .position(|t| *t == "Wi-Fi")
                 .unwrap_or(0);
@@ -1782,7 +2280,7 @@ fn render_mib_tree_node(
         let rw_badge = if node.access == "read-write" { " [RW]" } else { "" };
         let selected = st.mib_oid.trim() == node.oid;
         if ui
-            .selectable_label(selected, format!("📄 {}{rw_badge}", node.name))
+            .selectable_label(selected, format!("{}{rw_badge}", node.name))
             .clicked()
         {
             st.mib_oid = node.oid.to_string();
@@ -1796,7 +2294,7 @@ fn render_mib_tree_node(
             ));
         }
     } else {
-        let resp = egui::CollapsingHeader::new(format!("📁 {}", node.name))
+        let resp = egui::CollapsingHeader::new(node.name)
             .id_salt(("mib_tree", node.oid))
             .default_open(default_open)
             .show(ui, |ui| {
@@ -1830,7 +2328,7 @@ fn mib_browser_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevI
         ui.label(RichText::new("MIB Browser (SNMP Client)").strong().size(15.0));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .button(format!("📡 SNMP Manager (Traps: {trap_count})"))
+                .button(format!("SNMP Manager (Traps: {trap_count})"))
                 .clicked()
             {
                 st.desk = DesktopApp::SnmpManager;
@@ -1937,7 +2435,7 @@ fn mib_browser_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevI
                     }
                 }
             });
-        if ui.button(RichText::new("▶ Go").strong()).clicked() {
+        if ui.button(RichText::new("Выполнить").strong()).clicked() {
             trigger_go = true;
         }
         if ui.button("Очистить").clicked() {
@@ -2115,7 +2613,7 @@ fn snmp_manager_desktop_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui,
                 .size(15.0),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("🔍 MIB Browser").clicked() {
+            if ui.button("MIB Browser").clicked() {
                 st.desk = DesktopApp::MibBrowser;
             }
         });
@@ -2429,7 +2927,7 @@ fn attributes(app: &App, ui: &mut egui::Ui, id: DevId) {
         ui.label(d.ports.len().to_string());
         ui.end_row();
         ui.label("Вкладки PT");
-        ui.label(tabs_for(d.kind).join(", "));
+        ui.label(tabs_for(&d).join(", "));
         ui.end_row();
         ui.label("Программа");
         ui.label(if d.program.is_empty() { "не задана" } else { "задана" });
@@ -2545,7 +3043,7 @@ pub fn open(app: &mut App, id: DevId) {
 
 /// Небольшая сводка для инспектора.
 pub fn device_tabs_line(kind: DevKind) -> String {
-    tabs_for(kind).join(" · ")
+    tabs_for(&Device::new(kind, 0, String::new(), (0.0, 0.0))).join(" · ")
 }
 
 pub fn service_badge(dev: &Device) -> String {
@@ -2782,7 +3280,7 @@ fn iot_monitor_app(app: &mut App, st: &mut DeviceUi, ui: &mut egui::Ui, id: DevI
         if ui.button("← Назад").clicked() {
             st.desk = DesktopApp::Menu;
         }
-        ui.label(RichText::new("📡 Мониторинг состояния IoT-устройств").strong());
+        ui.label(RichText::new("Мониторинг состояния IoT-устройств").strong());
     });
     ui.separator();
 

@@ -175,7 +175,7 @@ pub fn stp_blocked_links(topo: &Topology) -> HashSet<LinkId> {
     let stp_switches: Vec<DevId> = topo
         .devices
         .values()
-        .filter(|d| d.kind.is_switch() && d.stp.enabled)
+        .filter(|d| d.kind.is_switch() && d.stp.enabled && d.powered_on)
         .map(|d| d.id)
         .collect();
     if stp_switches.len() < 2 {
@@ -349,7 +349,7 @@ impl L2Map {
             let (Some(pa), Some(pb)) = (da.ports.get(l.a.port), db.ports.get(l.b.port)) else {
                 continue;
             };
-            if !pa.enabled || !pb.enabled {
+            if !da.powered_on || !db.powered_on || !pa.enabled || !pb.enabled {
                 continue;
             }
             let vs = link_vlans(&da.eff_mode(l.a.port), &db.eff_mode(l.b.port), &global_vec);
@@ -410,6 +410,9 @@ impl L2Map {
 
         // Внутреннее мостовое соединение портов коммутатора в одном VLAN.
         for d in topo.devices.values() {
+            if !d.powered_on {
+                continue;
+            }
             if !d.kind.is_switch()
                 && d.kind != DevKind::Wep2ac
                 && d.kind != DevKind::Wep3ax
@@ -613,6 +616,9 @@ fn wireless_auth_ok(client: &Device, ap: &Device) -> bool {
 /// Точка доступа, с которой клиент сейчас ассоциирован (если аутентификация пройдена).
 pub fn wireless_peer(topo: &Topology, client_id: DevId) -> Option<WifiPeer> {
     let client = topo.device(client_id)?;
+    if !client.powered_on {
+        return None;
+    }
     if !client.kind.is_wireless_client()
         && !(client.kind.is_ap() && client.wireless.mode == "client-bridge")
     {
@@ -624,7 +630,7 @@ pub fn wireless_peer(topo: &Topology, client_id: DevId) -> Option<WifiPeer> {
     }
     let mut best: Option<WifiPeer> = None;
     for ap in topo.devices.values() {
-        if !ap.kind.is_ap() || ap.id == client_id {
+        if !ap.powered_on || !ap.kind.is_ap() || ap.id == client_id {
             continue;
         }
         let Some(aport) = wlan_port_index(ap) else { continue };
@@ -1733,6 +1739,9 @@ fn simulate_transport_inner(
     let Some(src) = topo.device(src_dev) else {
         return PingResult::fail("Источник не найден");
     };
+    if !src.powered_on {
+        return PingResult::fail_at(src_dev, format!("{}: устройство выключено (PWR OFF)", src.name));
+    }
 
     // Выбор исходящего интерфейса и адреса источника.
     let (sip, _siface) = match src_iface.and_then(|i| src.iface_ip(i).map(|n| (i.to_string(), n))) {
@@ -4111,6 +4120,105 @@ mod tests {
             let mail_res = send_email(&mut t, pc, "bob@corp.local", "Hi", "Body");
             assert!(mail_res.is_err(), "send_email должен возвращать ошибку, если у почтового сервера нет IP");
         }
+    }
+
+    #[test]
+    fn extended_hardware_modules_install_and_serialize() {
+        let mut t = Topology::empty();
+        let r1 = t.add_device(DevKind::Esr100, (0.0, 0.0));
+        let sw = t.add_device(DevKind::Mes2408, (200.0, 0.0));
+        let pbx = t.add_device(DevKind::Pbx, (400.0, 0.0));
+
+        // Выключаем питание перед установкой модулей
+        t.device_mut(r1).unwrap().powered_on = false;
+        t.device_mut(sw).unwrap().powered_on = false;
+        t.device_mut(pbx).unwrap().powered_on = false;
+
+        // Роутер: 10G SFP+, Wi-Fi 6 AP, IPS сенсор
+        t.device_mut(r1).unwrap().install_module(0, HardwareModule::SfpPlus10G).unwrap();
+        t.device_mut(r1).unwrap().install_module(1, HardwareModule::Wifi6Ap).unwrap();
+        t.device_mut(r1).unwrap().install_module(2, HardwareModule::IdsSensor).unwrap();
+        let r1d = t.device(r1).unwrap();
+        assert!(r1d.has_wireless());
+        assert_eq!(r1d.wireless.security, "wpa3");
+        assert!(r1d.security.ips_enabled && r1d.security.ips_inline_block);
+        assert!(r1d.ports.iter().any(|p| p.name.starts_with("te2/0/0")));
+
+        // Коммутатор: 8-портовый NM-ES2-8 и 4-портовый PoE+
+        let base_sw_ports = t.device(sw).unwrap().ports.len();
+        t.device_mut(sw).unwrap().install_module(0, HardwareModule::Nm8Esw).unwrap();
+        t.device_mut(sw).unwrap().install_module(1, HardwareModule::Hwic4Poe).unwrap();
+        assert_eq!(t.device(sw).unwrap().ports.len(), base_sw_ports + 12);
+
+        // АТС: VIC2-2FXS
+        t.device_mut(pbx).unwrap().install_module(0, HardwareModule::Vic2Fxs).unwrap();
+        assert!(t.device(pbx).unwrap().ports.iter().any(|p| p.name == "fxs0/0"));
+
+        // Проверка сохранения и загрузки .ept для всех новых модулей
+        let saved = crate::format::save(&t);
+        let loaded = crate::format::load(&saved).expect("deserialize extended modules");
+        assert_eq!(
+            loaded.device(r1).unwrap().module_slots[0].module,
+            Some(HardwareModule::SfpPlus10G)
+        );
+        assert_eq!(
+            loaded.device(r1).unwrap().module_slots[1].module,
+            Some(HardwareModule::Wifi6Ap)
+        );
+        assert_eq!(
+            loaded.device(r1).unwrap().module_slots[2].module,
+            Some(HardwareModule::IdsSensor)
+        );
+        assert_eq!(
+            loaded.device(sw).unwrap().module_slots[0].module,
+            Some(HardwareModule::Nm8Esw)
+        );
+        assert_eq!(
+            loaded.device(sw).unwrap().module_slots[1].module,
+            Some(HardwareModule::Hwic4Poe)
+        );
+        assert_eq!(
+            loaded.device(pbx).unwrap().module_slots[0].module,
+            Some(HardwareModule::Vic2Fxs)
+        );
+    }
+
+    #[test]
+    fn powered_off_device_blocks_ping_l2_bridging_and_cli() {
+        let mut t = Topology::empty();
+        let pc1 = t.add_device(DevKind::Pc, (0.0, 0.0));
+        let sw = t.add_device(DevKind::Mes2408, (200.0, 0.0));
+        let pc2 = t.add_device(DevKind::Pc, (400.0, 0.0));
+        t.connect(Endpoint { dev: pc1, port: 0 }, Endpoint { dev: sw, port: 0 }, CableType::Straight).unwrap();
+        t.connect(Endpoint { dev: sw, port: 1 }, Endpoint { dev: pc2, port: 0 }, CableType::Straight).unwrap();
+        t.device_mut(pc1).unwrap().ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 1), 24));
+        t.device_mut(pc2).unwrap().ports[0].ip = Some(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 2), 24));
+
+        // 1) При включённом питании ping проходит через коммутатор
+        assert!(simulate_ping(&t, pc1, Ipv4Addr::new(10, 0, 0, 2), None).success);
+
+        // 2) Выключаем коммутатор — L2-мост должен разорваться
+        t.device_mut(sw).unwrap().powered_on = false;
+        assert!(
+            !simulate_ping(&t, pc1, Ipv4Addr::new(10, 0, 0, 2), None).success,
+            "Выключенный коммутатор не должен передавать L2-трафик"
+        );
+
+        // 3) CLI на выключенном устройстве должен блокировать команды
+        let mut ses = crate::cli::CliSession::new(&t, sw);
+        ses.execute(&mut t, "enable");
+        assert!(
+            ses.output.iter().any(|l| l.text.contains("PWR OFF")),
+            "CLI на выключенном устройстве должен сообщать о PWR OFF"
+        );
+        assert_eq!(ses.mode, crate::cli::Mode::User);
+
+        // 4) Включаем коммутатор, выключаем PC1 — PC1 не может отправлять ping
+        t.device_mut(sw).unwrap().powered_on = true;
+        t.device_mut(pc1).unwrap().powered_on = false;
+        let res = simulate_ping(&t, pc1, Ipv4Addr::new(10, 0, 0, 2), None);
+        assert!(!res.success);
+        assert!(res.message.contains("PWR OFF"));
     }
 }
 

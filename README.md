@@ -191,10 +191,10 @@ git/           архив релизов
 | Платформа | Формат поставки | Установка / Запуск |
 |---|---|---|
 | **Windows 10/11 (x64)** | `NTS-Setup.exe` / `NTS.exe` | Запустите установщик `NTS-Setup.exe` (или портативный `NTS.exe`) |
-| **Linux (универсальный)** | `NTS-1.5.0-x86_64.AppImage` | `chmod +x NTS-1.5.0-x86_64.AppImage && ./NTS-1.5.0-x86_64.AppImage` |
-| **Debian / Ubuntu / Mint** | `nts_1.5.0_amd64.deb` | `sudo apt install ./nts_1.5.0_amd64.deb` |
-| **Fedora / RHEL / openSUSE** | `nts-1.5.0-1.x86_64.rpm` | `sudo dnf install -y --disablerepo=fedora-cisco-openh264 ./nts-1.5.0-1.x86_64.rpm` |
-| **Arch Linux / Manjaro (AUR)** | `PKGBUILD` / `.SRCINFO` / `.pkg.tar.zst` | `sudo pacman -U nts-1.5.0-1-x86_64.pkg.tar.zst` или сборка через `makepkg -si` в `packaging/` |
+| **Linux (универсальный)** | `NTS-2.0.0-x86_64.AppImage` | `chmod +x NTS-2.0.0-x86_64.AppImage && ./NTS-2.0.0-x86_64.AppImage` |
+| **Debian / Ubuntu / Mint** | `nts_2.0.0_amd64.deb` | `sudo apt install ./nts_2.0.0_amd64.deb` |
+| **Fedora / RHEL / openSUSE** | `nts-2.0.0-1.x86_64.rpm` | `sudo dnf install -y --disablerepo=fedora-cisco-openh264 ./nts-2.0.0-1.x86_64.rpm` |
+| **Arch Linux / Manjaro (AUR)** | `PKGBUILD` / `.SRCINFO` / `.pkg.tar.zst` | `sudo pacman -U nts-2.0.0-1-x86_64.pkg.tar.zst` или сборка через `makepkg -si` в `packaging/` |
 
 Все готовые пакеты и демонстрационные топологии (`.ept`) публикуются в разделе **GitHub Releases**.
 
