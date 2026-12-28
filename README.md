@@ -1,11 +1,11 @@
 # Net Topology Simulator (NTS)
 
 
-![NTS — рабочее пространство](docs/screen-1.png)
+![NTS v2.0 — рабочее пространство (режим «Проект»)](docs/screen-1.png)
 
-![NTS — окно устройства](docs/screen-2.png)
+![NTS v2.0 — режим «ИБ / SOC» и цветные зоны безопасности](docs/screen-2.png)
 
-![NTS — консоль и сервисы](docs/screen-3.png)
+![NTS v2.0 — нижняя панель CLI, конфигурации и SNMP-демо](docs/screen-3.png)
 
 **Net Topology Simulator (NTS)** — симулятор сетей с открытым исходным кодом,
 позиционируемый как **альтернатива Cisco Packet Tracer**. Интерфейс и принцип
